@@ -4,10 +4,26 @@ RUN apk add --no-cache openssl
 
 FROM base AS prepare
 
-RUN apk add git python3
-RUN git clone https://github.com/lkw199711/smanga-adonis.git /smanga-adonis
-RUN rm -rf \
-        /smanga-adonis/.git
+RUN apk add --no-cache git python3 patch
+
+# smanga-adonis 是独立的后端仓库（上游 package.json 为 UNLICENSED）。
+# 本仓库仅公开 GPLv2 主仓代码，不重新分发后端源码；镜像构建时从上游拉取固定 commit。
+# 如果拥有合法授权并准备了自己的后端补丁，可放入 patches/*.patch 自动应用。
+ARG SMANGA_ADONIS_REPO=https://github.com/lkw199711/smanga-adonis.git
+ARG SMANGA_ADONIS_COMMIT=a51be3ee83751caaaf964c9a5f07e1fcb3ad994b
+ARG SMANGA_ADONIS_APPLY_PATCH=true
+COPY ./patches /tmp/smanga-patches
+RUN git clone "$SMANGA_ADONIS_REPO" /smanga-adonis \
+    && git -C /smanga-adonis checkout --detach "$SMANGA_ADONIS_COMMIT" \
+    && if [ "$SMANGA_ADONIS_APPLY_PATCH" = "true" ]; then \
+         for patch_file in /tmp/smanga-patches/*.patch; do \
+           if [ -f "$patch_file" ]; then \
+             git -C /smanga-adonis apply --check "$patch_file" \
+             && git -C /smanga-adonis apply "$patch_file"; \
+           fi; \
+         done; \
+       fi \
+    && rm -rf /smanga-adonis/.git /tmp/smanga-patches
 
 FROM prepare AS builder
 
