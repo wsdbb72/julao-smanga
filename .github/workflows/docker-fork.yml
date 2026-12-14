@@ -66,4 +66,18 @@ jobs:
             | sed -n 's/.*provider *= *"\([^"]*\)".*/\1/p' | head -n 1)
           echo "Prisma provider in built image: $PROVIDER"
           test "$PROVIDER" = "mysql"
-          docker run --rm --entrypoint bash "$TAG" -n /etc/s6-overlay/s6-rc.d/init-config/run
+          docker run --rm --entrypoint bash "$TAG" -c '
+            set -euo pipefail
+            bash -n /etc/s6-overlay/s6-rc.d/init-config/run
+            mkdir -p /tmp/owner-check/app/sub
+            touch /tmp/owner-check/app/sub/file
+            groupmod -o -g 0 smanga
+            usermod -o -u 0 smanga
+            # PUID/PGID=0: root-owned files must appear already owned and skip chown.
+            test -z "$(find /tmp/owner-check/app -xdev ! -user smanga -print -quit)"
+            test -z "$(find /tmp/owner-check/app -xdev ! -group smanga -print -quit)"
+            # A real mismatch must still be detected.
+            chown 12345:12345 /tmp/owner-check/app/sub/file
+            test -n "$(find /tmp/owner-check/app -xdev ! -user smanga -print -quit)"
+            echo "BusyBox find ownership predicates OK"
+          '
