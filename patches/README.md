@@ -14,6 +14,7 @@
 | `0004-disable-p2p-tracker.patch` | P0-4 | 路由层永久禁用 P2P 与 Tracker 接口 |
 | `0005-pagination-defaults.patch` | P1-8 | `pageSize` 缺省默认 20，校验非法分页参数 |
 | `0006-natural-image-sort.patch` | P1-10 | 章节图片与 OPDS 图片按自然顺序排序（1, 2, 10） |
+| `0007-opds-performance-stability.patch` | 性能/稳定性/OPDS | 章节图片枚举缓存、并发请求合并、ZIP 同步解压去重、坏/逃逸 symlink 过滤、OPDS 分页校验、收藏权限分页、封面 realpath/private cache |
 
 `Dockerfile` 会在镜像构建阶段逐条执行 `git apply --check` 和 `git apply`。任意补丁校验或
 应用失败都会让 `docker build` 立即失败，不会继续生成“看起来打了补丁”的镜像。如果设置了
@@ -32,5 +33,5 @@
 ## 隐私/许可证说明
 
 `.gitignore` 已加入 `patches/*.patch`，避免以后无意提交更多后端补丁。当前已跟踪的
-`0001`–`0006` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
+`0001`–`0007` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
 请先移除这些补丁并改用 `SMANGA_ADONIS_APPLY_PATCH=false` 或私有后端仓。
