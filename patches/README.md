@@ -22,10 +22,12 @@
 ## 构建前依赖
 
 - Docker（能够执行 `docker build`）
-- 如果仓库中没有已构建的 `dist/docker`：Node.js + npm，以及可访问 npm registry 的网络
-  - 可设置 `SMANGA_NPM_REGISTRY=https://registry.npmmirror.com` 切换镜像源
-  - 可设置 `npm_config_fetch_timeout=600000` 增加超时
+- 如果仓库中没有已构建的 `dist/docker`：
+  - 有 Node.js + npm 时由脚本直接执行 `npm ci && npm run build-docker`
+  - 没有 Node/npm 时脚本会自动使用 `node:22-alpine3.22` 容器构建前端
+  - 需要访问 npm registry；可设置 `SMANGA_NPM_REGISTRY=https://registry.npmmirror.com` 和 `npm_config_fetch_timeout=600000`
 - Docker 构建阶段需要访问 GitHub（克隆后端）、npm registry（安装依赖）
+- `SMANGA_DB_CLIENT` 默认 `mysql`，可选 `pgsql` / `sqlite`；它决定最终镜像生成的 Prisma Client 类型
 
 ## 隐私/许可证说明
 

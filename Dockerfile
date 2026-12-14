@@ -72,9 +72,17 @@ RUN apk add --no-cache \
         jq \
         s6-overlay
 
+ARG SMANGA_DB_CLIENT=mysql
 RUN cd /app/adonis && \
     npm ci --omit=dev && \
-    npm run prisma:generate && \
+    case "$SMANGA_DB_CLIENT" in \
+      mysql) PRISMA_SCHEMA=./prisma/mysql/schema.prisma ;; \
+      pgsql|postgres|postgresql) PRISMA_SCHEMA=./prisma/pgsql/schema.prisma ;; \
+      sqlite) PRISMA_SCHEMA=./prisma/sqlite/schema.prisma ;; \
+      *) echo "ERROR: unsupported SMANGA_DB_CLIENT=$SMANGA_DB_CLIENT" >&2; exit 1 ;; \
+    esac && \
+    echo "Generating Prisma Client for $SMANGA_DB_CLIENT ($PRISMA_SCHEMA)" && \
+    ./node_modules/.bin/prisma generate --schema="$PRISMA_SCHEMA" && \
     mkdir cache
 
 RUN addgroup -S smanga -g 918 && \

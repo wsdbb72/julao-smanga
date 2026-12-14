@@ -12,15 +12,20 @@ Smanga 是一个自托管的漫画媒体库与阅读器，受 Emby 和 Plex 启�
 
 - `smanga-adonis` 是独立后端仓库，上游 `package.json` 为 `UNLICENSED` 且没有 LICENSE 文件。
 - 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0006`，修复 P0-1、P0-2、P0-3、P0-4、P1-8、P1-10。任意补丁校验或应用失败都会中止构建。
+- 默认 `SMANGA_DB_CLIENT=mysql`，构建时生成 MySQL 版 Prisma Client；可用 `SMANGA_DB_CLIENT=sqlite` 或 `pgsql` 覆盖。`init-config` 启动时还会校验配置的数据库 provider，只有与镜像内不一致时才重新生成。
+- `init-config` 只在属主确实不同的时候递归 `chown`；`PUID=0/PGID=0` 或属主已经匹配时不会遍历写入 `/app` 和 `/data`，避免 overlayfs/RAID 上卡启动。
+- 没有本机 Node/npm 时，`scripts/build-docker-fork.sh` 会自动使用 `node:22-alpine3.22` 容器执行 `npm ci && npm run build-docker`。
 - `patches/*.patch` 包含后端衍生修改，当前仅供自用/私有部署使用；向公众分发仓库或镜像前，请先取得 `smanga-adonis` 作者授权。`.gitignore` 已忽略新增的 `patches/*.patch`，避免意外提交更多补丁。
 - 如不使用本仓库补丁，可删除 `patches/*.patch` 并设置 `SMANGA_ADONIS_APPLY_PATCH=false`，或通过 build args 指向自己的私有后端仓库。
 
 ```bash
-# 在装有 Docker 的机器上构建；首次会按需 npm ci + vite build --mode docker
+# 在装有 Docker 的机器上构建；默认 MySQL Prisma Client；无 npm 时自动用 Node 容器构建前端
 ./scripts/build-docker-fork.sh smanga-nodejs:fork-20261215
 
-# 可选：指定 npm 镜像源与超时
-SMANGA_NPM_REGISTRY=https://registry.npmmirror.com npm_config_fetch_timeout=600000 \
+# 可选：指定后端类型（mysql / pgsql / sqlite）、npm 镜像源与超时
+SMANGA_DB_CLIENT=mysql \
+SMANGA_NPM_REGISTRY=https://registry.npmmirror.com \
+npm_config_fetch_timeout=600000 \
   ./scripts/build-docker-fork.sh smanga-nodejs:fork-20261215
 ```
 

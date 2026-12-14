@@ -200,11 +200,36 @@ else
   echo "PORT=$WEB_PORT" >> "$ENV_FILE"
 fi
 
-echo -e "Change owner to user smanga...\nIt may take a while"
+echo "[init-config] Checking ownership for smanga (${PUID}:${PGID})..."
 
 groupmod -o -g "${PGID}" smanga
 usermod -o -u "${PUID}" smanga
-chown -R "${PUID}:${PGID}" /app
+
+# 只在属主确实不同的时候才递归 chown。overlayfs/RAID 上全量 chown 会卡住
+# 容器启动（实测可超过 1 小时）；PUID=0/PGID=0 时这里应直接跳过。
+ensure_owner() {
+    local target="$1"
+    local recursive="${2:-0}"
+    [ -e "$target" ] || return 0
+
+    if [ "$recursive" = "1" ]; then
+        if [ -n "$(find "$target" -xdev ! -user smanga -print -quit 2>/dev/null)" ] \
+            || [ -n "$(find "$target" -xdev ! -group smanga -print -quit 2>/dev/null)" ]; then
+            echo "[init-config] Updating ownership recursively: $target"
+            chown -R "${PUID}:${PGID}" "$target"
+        fi
+        return 0
+    fi
+
+    local current_uid current_gid
+    current_uid=$(stat -c '%u' "$target" 2>/dev/null || true)
+    current_gid=$(stat -c '%g' "$target" 2>/dev/null || true)
+    if [ "$current_uid" != "$PUID" ] || [ "$current_gid" != "$PGID" ]; then
+        chown "${PUID}:${PGID}" "$target"
+    fi
+}
+
+ensure_owner /app 1
 mkdir -p \
     /data/config \
     /data/logs \
@@ -214,23 +239,38 @@ mkdir -p \
     /data/cache \
     /data/bookmark \
     /data/image-cache
-chown "${PUID}:${PGID}" /data
-chown -R "${PUID}:${PGID}" \
-    /data/config \
-    /data/logs \
-    /data/db
-chown "${PUID}:${PGID}" \
-    /data/poster \
-    /data/compress \
-    /data/cache \
-    /data/bookmark \
-    /data/image-cache
+ensure_owner /data 0
+ensure_owner /data/config 1
+ensure_owner /data/logs 1
+ensure_owner /data/db 1
+ensure_owner /data/poster 0
+ensure_owner /data/compress 0
+ensure_owner /data/cache 0
+ensure_owner /data/bookmark 0
+ensure_owner /data/image-cache 0
+echo "[init-config] Ownership check complete."
 
 cd /app/adonis || exit
 
-if ! HOME=/app s6-setuidgid smanga ./node_modules/.bin/prisma generate --schema="$SCHEMA_PATH"; then
-    echo "[init-config] Failed to generate Prisma Client for $CLIENT" >&2
-    exit 1
+# Dockerfile 已按 SMANGA_DB_CLIENT 生成对应 Prisma Client；只有配置切换了
+# 数据库类型或客户端缺失时才在启动阶段重新 generate，避免无谓的启动写入。
+GENERATED_SCHEMA="/app/adonis/node_modules/.prisma/client/schema.prisma"
+EXPECTED_PROVIDER="$CLIENT"
+[ "$EXPECTED_PROVIDER" = "pgsql" ] && EXPECTED_PROVIDER="postgresql"
+GENERATED_PROVIDER=""
+if [ -f "$GENERATED_SCHEMA" ]; then
+    GENERATED_PROVIDER=$(sed -n '/^datasource /,/^}/p' "$GENERATED_SCHEMA" \
+        | sed -n 's/^[[:space:]]*provider[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+        | head -n 1)
+fi
+if [ "$GENERATED_PROVIDER" != "$EXPECTED_PROVIDER" ]; then
+    echo "[init-config] Generating Prisma Client for $CLIENT ($SCHEMA_PATH)..."
+    if ! HOME=/app s6-setuidgid smanga ./node_modules/.bin/prisma generate --schema="$SCHEMA_PATH"; then
+        echo "[init-config] Failed to generate Prisma Client for $CLIENT" >&2
+        exit 1
+    fi
+else
+    echo "[init-config] Prisma Client already generated for $GENERATED_PROVIDER."
 fi
 
 HOME=/app s6-setuidgid smanga node --input-type=module - "$CLIENT" <<'NODE' || exit 1

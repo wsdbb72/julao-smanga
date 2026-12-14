@@ -8,6 +8,7 @@ on:
     paths:
       - 'Dockerfile'
       - '.dockerignore'
+      - 'docker/**'
       - 'patches/**'
       - 'scripts/build-docker-fork.sh'
       - '.github/workflows/docker-fork.yml'
@@ -17,6 +18,7 @@ on:
     paths:
       - 'Dockerfile'
       - '.dockerignore'
+      - 'docker/**'
       - 'patches/**'
       - 'scripts/build-docker-fork.sh'
       - '.github/workflows/docker-fork.yml'
@@ -42,9 +44,26 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
+      - name: Validate shell scripts
+        run: |
+          set -euo pipefail
+          bash -n scripts/build-docker-fork.sh
+          bash -n docker/etc/s6-overlay/s6-rc.d/init-config/run
+
       - name: Build Docker image
         run: |
           set -euo pipefail
           TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
           ./scripts/build-docker-fork.sh "$TAG"
           docker image inspect "$TAG" --format '{{.Id}} {{json .Config.Labels}}'
+
+      - name: Verify MySQL Prisma client and init script inside image
+        run: |
+          set -euo pipefail
+          TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
+          PROVIDER=$(docker run --rm --entrypoint sh "$TAG" -c \
+            'sed -n "/^datasource /,/^}/p" /app/adonis/node_modules/.prisma/client/schema.prisma' \
+            | sed -n 's/.*provider *= *"\([^"]*\)".*/\1/p' | head -n 1)
+          echo "Prisma provider in built image: $PROVIDER"
+          test "$PROVIDER" = "mysql"
+          docker run --rm --entrypoint bash "$TAG" -n /etc/s6-overlay/s6-rc.d/init-config/run
