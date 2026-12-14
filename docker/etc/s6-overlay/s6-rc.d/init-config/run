@@ -213,11 +213,12 @@ ensure_owner() {
     [ -e "$target" ] || return 0
 
     if [ "$recursive" = "1" ]; then
-        if [ -n "$(find "$target" -xdev ! -user smanga -print -quit 2>/dev/null)" ] \
-            || [ -n "$(find "$target" -xdev ! -group smanga -print -quit 2>/dev/null)" ]; then
-            echo "[init-config] Updating ownership recursively: $target"
-            chown -R "${PUID}:${PGID}" "$target"
-        fi
+        # 方案 B：只 chown 真正不匹配的条目，不做整棵树的递归写入。
+        # 注意 find 会包含 target 自身（例如 /app 的属组可能仍是旧 smanga gid 918），
+        # 这正是需要单独修正的第一层；已经正确的子文件不会触发写入。
+        find "$target" -xdev \( ! -user "$PUID" -o ! -group "$PGID" \) \
+            -exec chown -h "${PUID}:${PGID}" {} + \
+            || echo "[init-config] WARNING: some ownership updates failed under $target" >&2
         return 0
     fi
 
@@ -225,7 +226,7 @@ ensure_owner() {
     current_uid=$(stat -c '%u' "$target" 2>/dev/null || true)
     current_gid=$(stat -c '%g' "$target" 2>/dev/null || true)
     if [ "$current_uid" != "$PUID" ] || [ "$current_gid" != "$PGID" ]; then
-        chown "${PUID}:${PGID}" "$target"
+        chown -h "${PUID}:${PGID}" "$target"
     fi
 }
 

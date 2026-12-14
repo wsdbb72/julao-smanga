@@ -69,15 +69,26 @@ jobs:
           docker run --rm --entrypoint bash "$TAG" -c '
             set -euo pipefail
             bash -n /etc/s6-overlay/s6-rc.d/init-config/run
-            mkdir -p /tmp/owner-check/app/sub
-            touch /tmp/owner-check/app/sub/file
             groupmod -o -g 0 smanga
             usermod -o -u 0 smanga
-            # PUID/PGID=0: root-owned files must appear already owned and skip chown.
-            test -z "$(find /tmp/owner-check/app -xdev ! -user smanga -print -quit)"
-            test -z "$(find /tmp/owner-check/app -xdev ! -group smanga -print -quit)"
-            # A real mismatch must still be detected.
+
+            # 复现线上场景：/app 自身仍是旧 smanga gid 918，子文件全部 0:0。
+            mkdir -p /tmp/owner-check/app/sub
+            touch /tmp/owner-check/app/sub/file
+            chown 0:918 /tmp/owner-check/app
+
+            MATCHED=$(find /tmp/owner-check/app -xdev \( ! -user 0 -o ! -group 0 \) -print)
+            test "$MATCHED" = "/tmp/owner-check/app"
+            find /tmp/owner-check/app -xdev \( ! -user 0 -o ! -group 0 \) \
+              -exec chown -h 0:0 {} +
+            test "$(stat -c "%g" /tmp/owner-check/app)" = "0"
+            test -z "$(find /tmp/owner-check/app -xdev \( ! -user 0 -o ! -group 0 \) -print -quit)"
+
+            # 真正的子项不一致仍需被发现并修正。
             chown 12345:12345 /tmp/owner-check/app/sub/file
-            test -n "$(find /tmp/owner-check/app -xdev ! -user smanga -print -quit)"
-            echo "BusyBox find ownership predicates OK"
+            test -n "$(find /tmp/owner-check/app -xdev \( ! -user 0 -o ! -group 0 \) -print -quit)"
+            find /tmp/owner-check/app -xdev \( ! -user 0 -o ! -group 0 \) \
+              -exec chown -h 0:0 {} +
+            test -z "$(find /tmp/owner-check/app -xdev \( ! -user 0 -o ! -group 0 \) -print -quit)"
+            echo "Scheme B selective ownership update OK"
           '
