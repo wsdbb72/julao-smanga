@@ -1,0 +1,48 @@
+From 7a56b8f94e61a82999be209d6dd986aa16185466 Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 02:30:44 +0800
+Subject: [PATCH 1/6] P0-1: redact database credentials from deploy status
+
+---
+ app/controllers/deploys_controller.ts | 18 +++++++++++++-----
+ 1 file changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/app/controllers/deploys_controller.ts b/app/controllers/deploys_controller.ts
+index c3e09b7..4ad0866 100644
+--- a/app/controllers/deploys_controller.ts
++++ b/app/controllers/deploys_controller.ts
+@@ -71,18 +71,26 @@ export default class DeploysController {
+   }
+ 
+   /**
+-   * 查询部署状态（无鉴权）
++   * 查询部署状态（无鉴权，仅返回非敏感字段）
+    * GET /api/deploy/status
+-   * 返回 { deploy, sql }，前端据此跳转 init 页并预填数据库配置
++   * 前端据此跳转 init 页，并用非敏感字段预填数据库配置。
++   * 绝不返回 username / password 等凭据。
+    */
+   public async status({ response }: HttpContext) {
+     const config = get_config()
++    const sql = config.sql
++      ? {
++          deploy: Boolean(config.sql.deploy),
++          client: config.sql.client,
++          host: config.sql.host,
++          port: config.sql.port,
++          database: config.sql.database,
++        }
++      : null
+     return response.json({
+       code: 200,
+       message: '',
+-      data: {
+-        sql: config.sql || null,
+-      },
++      data: { sql },
+     })
+   }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

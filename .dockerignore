@@ -1,0 +1,9 @@
+.git
+.gitignore
+node_modules
+docs
+tests
+.vs
+.env
+.env.*
+*.log

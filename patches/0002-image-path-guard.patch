@@ -1,0 +1,637 @@
+From ab1af32b5610fd7b11521275eabee81c25af32b0 Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 02:30:44 +0800
+Subject: [PATCH 2/6] P0-3: guard image access with realpath and media
+ permissions
+
+---
+ app/controllers/images_controller.ts         |  85 +++-
+ app/services/media_file_access_service.ts    | 409 +++++++++++++++++++
+ app/validators/image.ts                      |   6 +-
+ tests/unit/media_file_access_service.spec.ts |  80 ++++
+ 4 files changed, 569 insertions(+), 11 deletions(-)
+ create mode 100644 app/services/media_file_access_service.ts
+ create mode 100644 tests/unit/media_file_access_service.spec.ts
+
+diff --git a/app/controllers/images_controller.ts b/app/controllers/images_controller.ts
+index 566d884..67e4219 100644
+--- a/app/controllers/images_controller.ts
++++ b/app/controllers/images_controller.ts
+@@ -4,21 +4,86 @@ import fs from 'fs'
+ import path from 'path'
+ import { imageFileBodyValidator, uploadImageBodyValidator } from '#validators/image'
+ import { compressReaderImage, readerImageContentType } from '#services/reader_image_service'
++import {
++  authorizeImageFile,
++  resolveChapterImagePage,
++  resolveRealFile,
++  type ResolvedRealFile,
++} from '#services/media_file_access_service'
+ 
+ export default class ImagesController {
+   public async index({ request, response }: HttpContext) {
+-    const { file, profile = 'original', width, quality } = await imageFileBodyValidator.validate(request.all())
+-
+-    // 由于书签等图片可能为不规则路径,因此不进行路径权限校验
+-    // 检查文件是否存在
+-    const stat = await fs.promises.stat(file).catch(() => null)
+-    if (!stat?.isFile()) {
+-      return response.status(400).json({
+-        message: '图片路径错误',
+-        error: 'image error.',
+-      })
++    const payload = await imageFileBodyValidator.validate(request.all())
++    const { file: requestedFile, chapterId, page, profile = 'original', width, quality } = payload
++    const user = (request as any).user
++
++    let target: ResolvedRealFile | null = null
++
++    if (chapterId != null || page != null) {
++      // 阅读器传 chapterId + page 时，完全忽略客户端 file，由服务端查库/磁盘定位。
++      if (
++        chapterId == null ||
++        page == null ||
++        !Number.isSafeInteger(chapterId) ||
++        !Number.isSafeInteger(page) ||
++        chapterId <= 0 ||
++        page <= 0
++      ) {
++        return response.status(400).json({
++          code: 400,
++          message: '章节图片参数无效',
++          error: 'invalid chapter image reference.',
++        })
++      }
++
++      const located = await resolveChapterImagePage(user, chapterId, page)
++      if (!located.ok) {
++        return response.status(located.status).json({
++          code: located.status,
++          message: located.message,
++          error: 'image access denied.',
++        })
++      }
++
++      target = await resolveRealFile(located.file)
++      if (!target || !(await authorizeImageFile(user, located.file, target.realPath))) {
++        return response.status(403).json({
++          code: 403,
++          message: '没有权限访问该图片',
++          error: 'image access denied.',
++        })
++      }
++    } else {
++      if (!requestedFile) {
++        return response.status(400).json({
++          code: 400,
++          message: '图片路径错误',
++          error: 'image error.',
++        })
++      }
++
++      target = await resolveRealFile(requestedFile)
++      if (!target) {
++        return response.status(400).json({
++          code: 400,
++          message: '图片路径错误',
++          error: 'image error.',
++        })
++      }
++
++      if (!(await authorizeImageFile(user, requestedFile, target.realPath))) {
++        return response.status(403).json({
++          code: 403,
++          message: '没有权限访问该图片',
++          error: 'image access denied.',
++        })
++      }
+     }
+ 
++    // 后续只使用已通过 realpath 边界校验的真实路径。
++    const file = target.realPath
++    const stat = target.stat
++
+     response.header('Cache-Control', 'private, no-cache')
+     if (profile !== 'original') {
+       const config = normalizeImageCompressionConfig(get_config().imageCompress)
+diff --git a/app/services/media_file_access_service.ts b/app/services/media_file_access_service.ts
+new file mode 100644
+index 0000000..bb2a3cd
+--- /dev/null
++++ b/app/services/media_file_access_service.ts
+@@ -0,0 +1,409 @@
++import fs from 'node:fs/promises'
++import type { Stats } from 'node:fs'
++import path from 'node:path'
++import prisma from '#start/prisma'
++import { activeChapter } from './library_visibility.js'
++import {
++  isWithinLibraryDirectory,
++  LibraryPathContext,
++  LibraryPathError,
++} from './library_path_service.js'
++import {
++  compare_archive_entry_paths,
++  image_files,
++  path_avatars,
++  path_bookmark,
++  path_cache,
++  path_compress,
++  path_poster,
++} from '#utils/index'
++
++export type FileAccessUser =
++  | {
++      userId?: number
++      role?: string | null
++      mediaPermit?: string | null
++      mediaLimit?: number[]
++      mediaPermissons?: Array<{ mediaId: number }>
++      mediaPermissions?: Array<{ mediaId: number }>
++    }
++  | null
++  | undefined
++
++export type ResolvedRealFile = {
++  realPath: string
++  stat: Stats
++}
++
++export type LibraryRoot = {
++  pathId: number
++  mediaId: number
++  rawRoot: string
++  realRoot: string
++}
++
++type ChapterImagePageResult =
++  | { ok: true; file: string }
++  | { ok: false; status: 403 | 404; message: string }
++
++function isMissingFilesystemError(error: unknown) {
++  const code = (error as NodeJS.ErrnoException | undefined)?.code
++  return (
++    code === 'ENOENT' ||
++    code === 'ENOTDIR' ||
++    code === 'EACCES' ||
++    code === 'EPERM' ||
++    code === 'ELOOP'
++  )
++}
++
++async function realpathOrNull(target: string): Promise<string | null> {
++  try {
++    return await fs.realpath(target)
++  } catch (error) {
++    if (isMissingFilesystemError(error)) return null
++    throw error
++  }
++}
++
++function uniqueStrings(values: string[]) {
++  return [...new Set(values.filter(Boolean))]
++}
++
++export function userCanAccessMedia(user: FileAccessUser, mediaId: number) {
++  if (!user) return false
++  if (user.role === 'admin' || user.mediaPermit === 'all') return true
++
++  const permitted = new Set<number>()
++  for (const id of user.mediaLimit ?? []) permitted.add(Number(id))
++  for (const entry of user.mediaPermissons ?? []) permitted.add(Number(entry.mediaId))
++  for (const entry of user.mediaPermissions ?? []) permitted.add(Number(entry.mediaId))
++  return permitted.has(Number(mediaId))
++}
++
++/**
++ * 先解析真实路径和文件类型。后续所有边界判断都基于 realpath，避免 `..`
++ * 或目录内符号链接把请求带出媒体根目录。
++ */
++export async function resolveRealFile(file: string): Promise<ResolvedRealFile | null> {
++  if (!file || file.includes('\0')) return null
++  try {
++    const realPath = await fs.realpath(file)
++    const stat = await fs.stat(realPath)
++    if (!stat.isFile()) return null
++    return { realPath, stat }
++  } catch (error) {
++    if (isMissingFilesystemError(error)) return null
++    throw error
++  }
++}
++
++export async function resolveLibraryRoot(pathRecord: any): Promise<LibraryRoot | null> {
++  let libraryPath: LibraryPathContext
++  try {
++    libraryPath = new LibraryPathContext(pathRecord)
++  } catch (error) {
++    if (error instanceof LibraryPathError) return null
++    throw error
++  }
++
++  let rawRoot: string
++  if (pathRecord.storageRootId) {
++    if (!libraryPath.rootPath || !pathRecord.pathContent) return null
++    try {
++      // 边界必须是本媒体库自己的 pathContent（如 storageRoot/media-a），
++      // 不能放宽整个 storageRoot，否则同存储根下的其他媒体库会被越权读取。
++      rawRoot = libraryPath.resolve(pathRecord.pathContent)
++    } catch (error) {
++      if (error instanceof LibraryPathError) return null
++      throw error
++    }
++  } else {
++    if (!pathRecord.pathContent) return null
++    rawRoot = path.resolve(pathRecord.pathContent)
++  }
++
++  const realRoot = await realpathOrNull(rawRoot)
++  if (!realRoot) return null
++
++  // 存储根绑定目录若通过符号链接指向挂载根之外，同样拒绝。
++  if (pathRecord.storageRootId && libraryPath.rootPath) {
++    const realStorageRoot = await realpathOrNull(libraryPath.rootPath)
++    if (!realStorageRoot || !isWithinLibraryDirectory(realStorageRoot, realRoot)) return null
++  }
++
++  return {
++    pathId: Number(pathRecord.pathId),
++    mediaId: Number(pathRecord.mediaId),
++    rawRoot,
++    realRoot,
++  }
++}
++
++async function loadLibraryRoots(): Promise<LibraryRoot[]> {
++  const paths = await prisma.path.findMany({
++    include: { storageRoot: true },
++  })
++  const roots: LibraryRoot[] = []
++  for (const record of paths) {
++    const root = await resolveLibraryRoot(record)
++    if (root) roots.push(root)
++  }
++  return roots
++}
++
++async function findActiveCompress(realFile: string) {
++  const rawRoot = path_compress()
++  const realRoot = await realpathOrNull(rawRoot)
++  if (!realRoot || !isWithinLibraryDirectory(realRoot, realFile)) return null
++
++  const relative = path.relative(realRoot, realFile)
++  const topDirectory = relative.split(path.sep)[0]
++  if (!topDirectory || topDirectory === '.' || topDirectory === '..') return null
++
++  const rawCandidate = path.join(rawRoot, topDirectory)
++  const realCandidate = path.join(realRoot, topDirectory)
++  return prisma.compress.findFirst({
++    where: {
++      chapter: activeChapter,
++      OR: [
++        { compressPath: rawCandidate },
++        { compressPath: realCandidate },
++        { compressPath: rawCandidate + path.sep },
++        { compressPath: realCandidate + path.sep },
++        { compressPath: { startsWith: rawCandidate + path.sep } },
++        { compressPath: { startsWith: realCandidate + path.sep } },
++      ],
++    },
++    select: { mediaId: true },
++  })
++}
++
++/** `/api/file` 使用的访问策略：真实文件必须落在活跃/归档媒体根或解压目录内。 */
++export async function authorizeLibraryOrCompressFile(user: FileAccessUser, realFile: string) {
++  if (!user) return false
++
++  const roots = await loadLibraryRoots()
++  for (const root of roots) {
++    if (
++      isWithinLibraryDirectory(root.realRoot, realFile) &&
++      userCanAccessMedia(user, root.mediaId)
++    ) {
++      return true
++    }
++  }
++
++  const compress = await findActiveCompress(realFile)
++  return Boolean(compress && userCanAccessMedia(user, compress.mediaId))
++}
++
++async function findManagedImageReferences(variants: string[]) {
++  const [mediaRows, mangaRows, chapterRows, metaRows] = await Promise.all([
++    prisma.media.findMany({
++      where: { mediaCover: { in: variants } },
++      select: { mediaId: true },
++    }),
++    prisma.manga.findMany({
++      where: { mangaCover: { in: variants } },
++      select: { mediaId: true },
++    }),
++    prisma.chapter.findMany({
++      where: { chapterCover: { in: variants } },
++      select: { mediaId: true },
++    }),
++    prisma.meta.findMany({
++      where: { metaFile: { in: variants } },
++      select: {
++        chapter: { select: { mediaId: true } },
++        manga: { select: { mediaId: true } },
++      },
++    }),
++  ])
++
++  const mediaIds = new Set<number>()
++  for (const row of mediaRows) mediaIds.add(row.mediaId)
++  for (const row of mangaRows) mediaIds.add(row.mediaId)
++  for (const row of chapterRows) mediaIds.add(row.mediaId)
++  for (const row of metaRows) {
++    if (row.chapter?.mediaId) mediaIds.add(row.chapter.mediaId)
++    else if (row.manga?.mediaId) mediaIds.add(row.manga.mediaId)
++  }
++  return [...mediaIds]
++}
++
++function pathVariants(rawRoot: string, realRoot: string, requestedFile: string, realFile: string) {
++  const relative = path.relative(realRoot, realFile)
++  if (!relative || relative === '..' || relative.startsWith('..' + path.sep)) {
++    return uniqueStrings([requestedFile, realFile])
++  }
++  return uniqueStrings([
++    requestedFile,
++    realFile,
++    path.join(rawRoot, relative),
++    path.join(realRoot, relative),
++  ])
++}
++
++async function isReferencedManagedImage(
++  user: FileAccessUser,
++  rawRoot: string,
++  requestedFile: string,
++  realFile: string
++) {
++  const realRoot = await realpathOrNull(rawRoot)
++  if (!realRoot || !isWithinLibraryDirectory(realRoot, realFile)) return false
++
++  const variants = pathVariants(rawRoot, realRoot, requestedFile, realFile)
++  const mediaIds = await findManagedImageReferences(variants)
++  return mediaIds.some((mediaId) => userCanAccessMedia(user, mediaId))
++}
++
++async function isOwnBookmarkImage(user: FileAccessUser, requestedFile: string, realFile: string) {
++  const userId = Number(user?.userId)
++  if (!Number.isSafeInteger(userId) || userId <= 0) return false
++
++  const rawRoot = path_bookmark()
++  const realRoot = await realpathOrNull(rawRoot)
++  if (!realRoot || !isWithinLibraryDirectory(realRoot, realFile)) return false
++
++  const variants = pathVariants(rawRoot, realRoot, requestedFile, realFile)
++  const bookmark = await prisma.bookmark.findFirst({
++    where: {
++      userId,
++      pageImage: { in: variants },
++    },
++    select: { bookmarkId: true, mediaId: true },
++  })
++  return Boolean(bookmark && userCanAccessMedia(user, bookmark.mediaId))
++}
++
++async function isAvatarImage(realFile: string) {
++  const realRoot = await realpathOrNull(path_avatars())
++  return Boolean(realRoot && isWithinLibraryDirectory(realRoot, realFile))
++}
++
++async function isAdminPosterPreview(user: FileAccessUser, realFile: string) {
++  if (!user || (user.role !== 'admin' && user.mediaPermit !== 'all')) return false
++  const realRoot = await realpathOrNull(path_poster())
++  return Boolean(realRoot && isWithinLibraryDirectory(realRoot, realFile))
++}
++
++/**
++ * `/api/image` 的访问策略：
++ * 1. 媒体库 / 解压目录：用户必须有该媒体库权限；
++ * 2. 海报、缓存、书签：必须是数据库引用且属于用户可访问的媒体（书签还须本人所有）；
++ * 3. 头像：允许登录用户读取 avatars 目录内的文件；
++ * 4. 其他路径一律拒绝（包括 .env、config、任意系统文件）。
++ */
++export async function authorizeImageFile(
++  user: FileAccessUser,
++  requestedFile: string,
++  realFile: string
++) {
++  if (!user) return false
++  if (await authorizeLibraryOrCompressFile(user, realFile)) return true
++  if (await isAvatarImage(realFile)) return true
++  // 管理员在封面编辑弹窗上传后、保存 DB 前会立即请求预览；poster 目录内仅存放封面图。
++  if (await isAdminPosterPreview(user, realFile)) return true
++  if (await isOwnBookmarkImage(user, requestedFile, realFile)) return true
++  if (await isReferencedManagedImage(user, path_poster(), requestedFile, realFile)) return true
++  if (await isReferencedManagedImage(user, path_cache(), requestedFile, realFile)) return true
++  return false
++}
++
++/**
++ * 按 chapterId + page 在服务端定位图片（1-based）。
++ * 不信任客户端提供的 file 路径；调用方仍须再执行一次 realpath 边界校验。
++ */
++export async function resolveChapterImagePage(
++  user: FileAccessUser,
++  chapterId: number,
++  page: number
++): Promise<ChapterImagePageResult> {
++  const chapter = await prisma.chapter.findUnique({
++    where: { chapterId, ...activeChapter },
++  })
++  if (!chapter) return { ok: false, status: 404, message: '章节不存在' }
++  if (!userCanAccessMedia(user, chapter.mediaId)) {
++    return { ok: false, status: 403, message: '没有权限访问该章节' }
++  }
++
++  const pathRecord = await prisma.path.findUnique({
++    where: { pathId: chapter.pathId },
++    include: { storageRoot: true },
++  })
++  if (!pathRecord) return { ok: false, status: 404, message: '章节路径不存在' }
++
++  let rawChapterPath: string
++  try {
++    rawChapterPath = new LibraryPathContext(pathRecord).resolve(chapter.chapterPath)
++  } catch (error) {
++    if (error instanceof LibraryPathError)
++      return { ok: false, status: 404, message: '章节路径无效' }
++    throw error
++  }
++
++  if (chapter.chapterType === 'pdf') {
++    if (page !== 1) return { ok: false, status: 404, message: '图片页不存在' }
++    return { ok: true, file: rawChapterPath }
++  }
++
++  const root = await resolveLibraryRoot(pathRecord)
++  if (!root) return { ok: false, status: 404, message: '媒体根目录不可用' }
++
++  let realChapterPath: string
++  try {
++    realChapterPath = await fs.realpath(rawChapterPath)
++  } catch (error) {
++    if (isMissingFilesystemError(error))
++      return { ok: false, status: 404, message: '章节文件不存在' }
++    throw error
++  }
++  if (!isWithinLibraryDirectory(root.realRoot, realChapterPath)) {
++    return { ok: false, status: 403, message: '章节路径超出媒体根目录' }
++  }
++
++  let chapterStat: Stats
++  try {
++    chapterStat = await fs.stat(realChapterPath)
++  } catch (error) {
++    if (isMissingFilesystemError(error))
++      return { ok: false, status: 404, message: '章节文件不存在' }
++    throw error
++  }
++
++  const exclude = pathRecord.exclude || ''
++  let images: string[]
++  if (chapter.chapterType === 'img' || chapterStat.isDirectory()) {
++    try {
++      images = image_files(realChapterPath, exclude).sort(compare_archive_entry_paths)
++    } catch {
++      return { ok: false, status: 404, message: '章节目录无法读取' }
++    }
++  } else {
++    const compress = await prisma.compress.findUnique({ where: { chapterId } })
++    if (!compress?.compressPath) return { ok: false, status: 404, message: '章节尚未解压' }
++
++    const realCompressRoot = await realpathOrNull(path_compress())
++    let realCompressPath: string
++    try {
++      realCompressPath = await fs.realpath(compress.compressPath)
++    } catch (error) {
++      if (isMissingFilesystemError(error))
++        return { ok: false, status: 404, message: '解压目录不存在' }
++      throw error
++    }
++    if (!realCompressRoot || !isWithinLibraryDirectory(realCompressRoot, realCompressPath)) {
++      return { ok: false, status: 403, message: '解压目录超出允许范围' }
++    }
++    try {
++      images = image_files(realCompressPath, exclude).sort(compare_archive_entry_paths)
++    } catch {
++      return { ok: false, status: 404, message: '解压目录无法读取' }
++    }
++  }
++
++  const file = images[page - 1]
++  if (!file) return { ok: false, status: 404, message: '图片页不存在' }
++  return { ok: true, file }
++}
+diff --git a/app/validators/image.ts b/app/validators/image.ts
+index 23760ed..9b60b5e 100644
+--- a/app/validators/image.ts
++++ b/app/validators/image.ts
+@@ -3,7 +3,11 @@ import { coverProfiles, imageProfiles } from '#utils/index'
+ 
+ export const imageFileBodyValidator = vine.compile(
+   vine.object({
+-    file: vine.string().trim().minLength(1),
++    // 新版阅读器优先传 chapterId + page，由服务端查库定位图片；
++    // file 保留给封面、头像、书签等受管图片路径（服务端再做 realpath + 权限校验）。
++    file: vine.string().trim().minLength(1).optional(),
++    chapterId: vine.number().withoutDecimals().min(1).nullable().optional(),
++    page: vine.number().withoutDecimals().min(1).nullable().optional(),
+     profile: vine.enum(imageProfiles).optional(),
+     width: vine.number().withoutDecimals().min(400).max(3200).optional(),
+     quality: vine.number().withoutDecimals().min(40).max(95).optional(),
+diff --git a/tests/unit/media_file_access_service.spec.ts b/tests/unit/media_file_access_service.spec.ts
+new file mode 100644
+index 0000000..64dbd2c
+--- /dev/null
++++ b/tests/unit/media_file_access_service.spec.ts
+@@ -0,0 +1,80 @@
++import fs from 'node:fs'
++import os from 'node:os'
++import path from 'node:path'
++import { test } from '@japa/runner'
++import {
++  resolveLibraryRoot,
++  resolveRealFile,
++  userCanAccessMedia,
++} from '#services/media_file_access_service'
++
++test.group('media file access policy', () => {
++  test('checks role, global permission and per-media grants', ({ assert }) => {
++    assert.isTrue(userCanAccessMedia({ role: 'admin', mediaPermit: 'limit' }, 99))
++    assert.isTrue(userCanAccessMedia({ role: 'user', mediaPermit: 'all' }, 99))
++    assert.isTrue(userCanAccessMedia({ role: 'user', mediaPermit: 'limit', mediaLimit: [3, 8] }, 8))
++    assert.isTrue(
++      userCanAccessMedia(
++        { role: 'user', mediaPermit: 'limit', mediaPermissons: [{ mediaId: 5 }] },
++        5
++      )
++    )
++    assert.isFalse(userCanAccessMedia({ role: 'user', mediaPermit: 'limit', mediaLimit: [3] }, 8))
++    assert.isFalse(userCanAccessMedia(null, 1))
++  })
++
++  test('resolves symlinks to their real target so boundary checks cannot be fooled', async ({
++    assert,
++  }) => {
++    const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'smanga-file-access-'))
++    const inside = path.join(fixture, 'inside.png')
++    const outside = path.join(fixture, 'outside.txt')
++    const link = path.join(fixture, 'link.png')
++    fs.writeFileSync(inside, 'image')
++    fs.writeFileSync(outside, 'secret')
++    fs.symlinkSync(outside, link)
++
++    try {
++      const resolved = await resolveRealFile(link)
++      assert.isNotNull(resolved)
++      assert.equal(resolved!.realPath, fs.realpathSync(outside))
++      assert.equal(resolved!.stat.isFile(), true)
++      assert.isNull(await resolveRealFile(fixture))
++    } finally {
++      fs.rmSync(fixture, { recursive: true, force: true })
++    }
++  })
++})
++
++test.group('storage root media path boundaries', () => {
++  test('uses the pathContent directory instead of the whole storage root', async ({ assert }) => {
++    const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'smanga-storage-root-access-'))
++    const root = path.join(fixture, 'mount')
++    const mediaA = path.join(root, 'media-a')
++    const mediaB = path.join(root, 'media-b')
++    fs.mkdirSync(mediaA, { recursive: true })
++    fs.mkdirSync(mediaB, { recursive: true })
++    const record = {
++      pathId: 1,
++      mediaId: 2,
++      storageRootId: 3,
++      pathContent: 'media-a',
++      storageRoot: {
++        storageRootId: 3,
++        rootPath: root,
++        enabled: 1,
++        deleteFlag: 0,
++      },
++    }
++
++    try {
++      const resolved = await resolveLibraryRoot(record)
++      assert.isNotNull(resolved)
++      assert.equal(resolved!.realRoot, fs.realpathSync(mediaA))
++      assert.notEqual(resolved!.realRoot, fs.realpathSync(mediaB))
++      assert.isNull(await resolveLibraryRoot({ ...record, pathContent: '../escape' }))
++    } finally {
++      fs.rmSync(fixture, { recursive: true, force: true })
++    }
++  })
++})
+-- 
+2.50.1 (Apple Git-155)
+

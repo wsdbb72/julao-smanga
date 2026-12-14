@@ -16,12 +16,20 @@ COPY ./patches /tmp/smanga-patches
 RUN git clone "$SMANGA_ADONIS_REPO" /smanga-adonis \
     && git -C /smanga-adonis checkout --detach "$SMANGA_ADONIS_COMMIT" \
     && if [ "$SMANGA_ADONIS_APPLY_PATCH" = "true" ]; then \
+         patch_count=0; \
          for patch_file in /tmp/smanga-patches/*.patch; do \
-           if [ -f "$patch_file" ]; then \
-             git -C /smanga-adonis apply --check "$patch_file" \
-             && git -C /smanga-adonis apply "$patch_file"; \
-           fi; \
+           [ -f "$patch_file" ] || continue; \
+           patch_count=$((patch_count + 1)); \
+           echo "Applying backend patch: ${patch_file##*/}"; \
+           git -C /smanga-adonis apply --check "$patch_file" \
+             || { echo "ERROR: backend patch check failed: $patch_file" >&2; exit 1; }; \
+           git -C /smanga-adonis apply "$patch_file" \
+             || { echo "ERROR: backend patch apply failed: $patch_file" >&2; exit 1; }; \
          done; \
+         if [ "$patch_count" -eq 0 ]; then \
+           echo "ERROR: SMANGA_ADONIS_APPLY_PATCH=true but no patches found" >&2; \
+           exit 1; \
+         fi; \
        fi \
     && rm -rf /smanga-adonis/.git /tmp/smanga-patches
 
@@ -32,6 +40,13 @@ RUN npm install
 RUN npm run build
 
 FROM base
+
+LABEL org.opencontainers.image.title="julao-smanga" \
+      org.opencontainers.image.description="sManga Docker deployment fork with pinned backend security patches" \
+      org.opencontainers.image.source="https://github.com/wsdbb72/julao-smanga" \
+      org.opencontainers.image.version="fork-20261215" \
+      org.opencontainers.image.licenses="GPL-2.0-only AND LicenseRef-smanga-adonis-UNLICENSED" \
+      com.wsdbb72.smanga.backend.commit="a51be3ee83751caaaf964c9a5f07e1fcb3ad994b"
 
 ENV S6_SERVICES_GRACETIME=30000 \
     S6_KILL_GRACETIME=60000 \

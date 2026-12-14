@@ -1,0 +1,239 @@
+From 479d0545b559db737c6aeeb50e3f89d3fbc3465a Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 02:30:44 +0800
+Subject: [PATCH 4/6] P0-4: disable P2P and tracker routes in Docker fork
+
+---
+ app/middleware/auth_middleware.ts          | 17 ++++-
+ app/middleware/p2p_peer_auth_middleware.ts | 66 ++-----------------
+ app/middleware/tracker_auth_middleware.ts  | 75 ++--------------------
+ 3 files changed, 23 insertions(+), 135 deletions(-)
+
+diff --git a/app/middleware/auth_middleware.ts b/app/middleware/auth_middleware.ts
+index 30fd482..8417816 100644
+--- a/app/middleware/auth_middleware.ts
++++ b/app/middleware/auth_middleware.ts
+@@ -45,17 +45,28 @@ export default class AuthMiddleware {
+       return
+     }
+ 
+-    // /file、/analysis 已纳入用户 token 鉴权。
+-    const skipRoutes = ['/deploy', '/test', '/login', '/homepage', '/tracker', '/p2p/serve', '/p2p/verify']
++    // /file、/analysis 已纳入用户 token 鉴权；P2P/Tracker 在 fork 中整体禁用。
++    const skipRoutes = ['/deploy', '/test', '/login', '/homepage']
+ 
+     // 用 "全等 或 以 prefix/ 开头" 的方式精确匹配,避免 /p2p 误命中 /api/p2p,或 /tracker 误命中 /trackerxxx
+     const url = normalizeApiPath(rawUrl)
+ 
++    // 本 fork 只做 Docker 部署，不使用 P2P/Tracker：路由层永久关闭，
++    // 即使配置里 p2p.enable=true 也无法触达对等节点读写接口。
++    const disabledP2pRoute = ['/p2p', '/tracker', '/tracker-admin'].some(
++      (prefix) => url === prefix || url.startsWith(prefix + '/')
++    )
++    if (disabledP2pRoute) {
++      return response
++        .status(403)
++        .json(new SResponse({ code: 1, message: '此构建已禁用 P2P/Tracker 功能', status: 'p2p disabled' }))
++    }
++
+     const isSkipped = skipRoutes.some((prefix) => url === prefix || url.startsWith(prefix + '/'))
+     // 头像图片允许公开访问 (GET only, img 标签不携带 token)
+     const isAvatarGet = url.startsWith('/user/avatar/') && request.method() === 'GET'
+     if (isSkipped || isAvatarGet) {
+-      // 部署/测试/登录/对外接口/对等节点接口跳过用户 token 校验
++      // 部署/测试/登录/HomePage 对外接口跳过用户 token 校验
+       await next()
+       return
+     }
+diff --git a/app/middleware/p2p_peer_auth_middleware.ts b/app/middleware/p2p_peer_auth_middleware.ts
+index 8339b66..85d30e6 100644
+--- a/app/middleware/p2p_peer_auth_middleware.ts
++++ b/app/middleware/p2p_peer_auth_middleware.ts
+@@ -1,7 +1,6 @@
+ import type { HttpContext } from '@adonisjs/core/http'
+ import type { NextFn } from '@adonisjs/core/types/http'
+ import { SResponse } from '#interfaces/response'
+-import { get_config } from '#utils/index'
+ 
+ function normalizeApiPath(url: string) {
+   const path = url.split('?')[0] || '/'
+@@ -33,71 +32,16 @@ export default class P2PPeerAuthMiddleware {
+     const { request, response } = ctx
+     const url = normalizeApiPath(request.url())
+ 
+-    // 仅对 /p2p/serve 与 /p2p/serve/* 生效
++    // 仅对 /p2p/serve 与 /p2p/serve/* 生效；本 fork 永久禁用 P2P。
+     const isPeerServeRoute = url === '/p2p/serve' || url.startsWith('/p2p/serve/')
+     if (!isPeerServeRoute) {
+       await next()
+       return
+     }
+ 
+-    const p2p = get_config()?.p2p
+-    const clientIp = request.ip()
+-    if (!p2p?.enable || !p2p?.role?.node) {
+-      console.warn(
+-        `[p2p-serve] 503 P2P未启用 | url=${url} ip=${clientIp} ` +
+-        `enable=${p2p?.enable} role.node=${p2p?.role?.node}`
+-      )
+-      return response
+-        .status(503)
+-        .json(new SResponse({ code: 1, message: 'P2P 未启用', status: 'p2p disabled' }))
+-    }
+-
+-    const nodeId = request.header('x-node-id')
+-    const groupNo = request.header('x-group-no')
+-    const timestamp = Number(request.header('x-timestamp') || 0)
+-
+-    if (!nodeId || !groupNo) {
+-      console.warn(
+-        `[p2p-serve] 401 缺少握手头 | url=${url} ip=${clientIp} ` +
+-        `X-Node-Id=${nodeId || '(缺失)'} X-Group-No=${groupNo || '(缺失)'}`
+-      )
+-      return response.status(401).json(
+-        new SResponse({
+-          code: 1,
+-          message: '缺少节点握手信息 (需要 X-Node-Id 与 X-Group-No 请求头)',
+-          status: 'unauthorized',
+-          data: { hasNodeId: !!nodeId, hasGroupNo: !!groupNo },
+-        })
+-      )
+-    }
+-
+-    // 时间戳(宽容 5 分钟)
+-    const now = Date.now()
+-    if (timestamp && Math.abs(now - timestamp) > 5 * 60 * 1000) {
+-      const diffSec = Math.floor((now - timestamp) / 1000)
+-      console.warn(
+-        `[p2p-serve] 401 时间戳过期 | url=${url} nodeId=${nodeId} groupNo=${groupNo} ` +
+-        `clientTs=${timestamp} serverTs=${now} diff=${diffSec}s`
+-      )
+-      return response.status(401).json(
+-        new SResponse({
+-          code: 1,
+-          message: `时间戳超出有效期(与服务端相差 ${diffSec}s,请检查双方时钟同步)`,
+-          status: 'unauthorized',
+-          data: { clientTimestamp: timestamp, serverTimestamp: now, diffSeconds: diffSec },
+-        })
+-      )
+-    }
+-
+-    // ============= 群组成员关系已在 Tracker 端集中校验 =============
+-    // 拉取方在发现 seeds 时已经过 tracker 鉴权(seeds 接口校验成员关系),
+-    // 此处不再重复验证,仅保留握手头与时间戳校验作为基础安全防护。
+-
+-    // TODO: 基于 Tracker 下发的 groupSecret 做 HMAC 签名校验
+-    // const signature = request.header('x-signature')
+-
+-    ;(request as any).p2pContext = { callerNodeId: nodeId, groupNo }
+-
+-    await next()
++    console.warn(`[p2p-serve] 403 P2P disabled in this fork | url=${url} ip=${request.ip()}`)
++    return response
++      .status(403)
++      .json(new SResponse({ code: 1, message: 'P2P 在此构建中已禁用', status: 'p2p disabled' }))
+   }
+ }
+diff --git a/app/middleware/tracker_auth_middleware.ts b/app/middleware/tracker_auth_middleware.ts
+index 15fe9af..ff056df 100644
+--- a/app/middleware/tracker_auth_middleware.ts
++++ b/app/middleware/tracker_auth_middleware.ts
+@@ -1,8 +1,6 @@
+ import type { HttpContext } from '@adonisjs/core/http'
+ import type { NextFn } from '@adonisjs/core/types/http'
+-import prisma from '#start/prisma'
+ import { SResponse } from '#interfaces/response'
+-import { get_config } from '#utils/index'
+ 
+ function normalizeApiPath(url: string) {
+   const path = url.split('?')[0] || '/'
+@@ -20,82 +18,17 @@ function normalizeApiPath(url: string) {
+ export default class TrackerAuthMiddleware {
+   async handle(ctx: HttpContext, next: NextFn) {
+     const { request, response } = ctx
+-
+     const url = normalizeApiPath(request.url())
+ 
+-    // 仅对 /tracker 与 /tracker/* 路径生效,其余直接放行 (避免误匹配 /trackerxxx)
++    // 仅对 /tracker 与 /tracker/* 生效；本 fork 永久禁用 Tracker。
+     const isTrackerRoute = url === '/tracker' || url.startsWith('/tracker/')
+     if (!isTrackerRoute) {
+       await next()
+       return
+     }
+ 
+-    // 总开关校验
+-    const p2p = get_config()?.p2p
+-    if (!p2p?.enable || !p2p?.role?.tracker) {
+-      return response
+-        .status(503)
+-        .json(new SResponse({ code: 1, message: 'Tracker 未启用', status: 'tracker disabled' }))
+-    }
+-
+-    // 公开访问的接口白名单(精确匹配,避免前缀误伤)
+-    //   - /tracker/node/register: 节点注册(首次)
+-    //   - /tracker/node/import:   从其他 tracker 导入节点(多 tracker 同步)
+-    //   - /tracker/node/whoami:   客户端网络可达性自检(返回 tracker 视角看到的 IP)
+-    //   - /tracker/sync/*:        Tracker 间同步接口(走 X-Sync-Key 鉴权,不走节点鉴权)
+-    if (
+-      url === '/tracker/node/register' ||
+-      url === '/tracker/node/import' ||
+-      url === '/tracker/node/whoami' ||
+-      url.startsWith('/tracker/sync/')
+-    ) {
+-      await next()
+-      return
+-    }
+-
+-    const nodeId = request.header('x-node-id')
+-
+-    if (!nodeId) {
+-      return response
+-        .status(401)
+-        .json(new SResponse({ code: 1, message: '缺少节点鉴权信息', status: 'unauthorized' }))
+-    }
+-
+-    const node = await prisma.tracker_node.findUnique({ where: { nodeId } })
+-
+-    if (!node) {
+-      return response
+-        .status(401)
+-        .json(new SResponse({ code: 1, message: '节点不存在', status: 'unauthorized' }))
+-    }
+-
+-    if (node.banned === 1) {
+-      return response.status(403).json(
+-        new SResponse({
+-          code: 1,
+-          message: '节点已被封禁: ' + (node.bannedReason || ''),
+-          status: 'banned',
+-        })
+-      )
+-    }
+-
+-    // 在线检查豁免: 心跳接口允许离线节点调用,否则节点被标记离线后永远无法恢复(死锁)
+-    // 心跳成功后 tracker 会自动将 online 置 1,恢复正常
+-    const isHeartbeat = url === '/tracker/node/heartbeat'
+-    if (node.online !== 1 && !isHeartbeat) {
+-      return response.status(403).json(
+-        new SResponse({
+-          code: 1,
+-          message: '节点离线，不允许操作',
+-          status: 'offline',
+-        })
+-      )
+-    }
+-
+-    // 挂载节点上下文
+-    ;(request as any).trackerNode = node
+-    ;(request as any).trackerNodeId = nodeId
+-
+-    await next()
++    return response
++      .status(403)
++      .json(new SResponse({ code: 1, message: 'Tracker 在此构建中已禁用', status: 'p2p disabled' }))
+   }
+ }
+-- 
+2.50.1 (Apple Git-155)
+

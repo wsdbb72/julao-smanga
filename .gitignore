@@ -28,3 +28,5 @@ pnpm-debug.log*
 
 #Electron-builder output
 /dist_electron
+# Backend patches are UNLICENSED derivatives; additional patch files require explicit force-add.
+patches/*.patch

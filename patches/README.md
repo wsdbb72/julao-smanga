@@ -1,20 +1,34 @@
-# Optional backend patches
+# smanga-adonis 后端安全补丁
 
-本仓库只包含 GPLv2 许可的 `smanga` 主仓代码。
+`smanga-adonis` 是独立后端仓库，上游 `package.json` 标注为 `UNLICENSED` 且没有 LICENSE 文件。
+本目录补丁包含针对固定基线 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b` 的后端衍生修改，
+仅用于自用或已取得作者授权的构建；向公众分发镜像、源码或补丁前请先取得作者授权。
 
-构建镜像时 `Dockerfile` 会从上游 `lkw199711/smanga-adonis` 拉取固定 commit；后端仓库的
-`package.json` 标注为 `UNLICENSED` 且没有 LICENSE 文件，因此本仓库**不包含、也不重新分发**
-后端源码或后端补丁。向公众分发包含该后端的镜像前，请先取得上游作者授权。
+## 补丁清单（按文件名顺序应用）
 
-如果你拥有授权或合法的自用修复，可以把补丁文件命名为 `*.patch` 放在本目录，`Dockerfile`
-会在构建时按文件名顺序自动应用。目录中没有 `*.patch` 时，构建的是上游未打补丁的后端。
+| 补丁 | 问题 | 内容 |
+|---|---|---|
+| `0001-deploy-status-redact.patch` | P0-1 | `/api/deploy/status` 不再返回数据库 `username/password` |
+| `0002-image-path-guard.patch` | P0-3 | `/api/image` 增加 `realpath`/媒体权限校验，支持按 `chapterId + page` 查库定位 |
+| `0003-analysis-file-auth.patch` | P0-2 | `/analysis`、`/file` 要求 token；分享 secret/作用域校验；响应路径脱敏 |
+| `0004-disable-p2p-tracker.patch` | P0-4 | 路由层永久禁用 P2P 与 Tracker 接口 |
+| `0005-pagination-defaults.patch` | P1-8 | `pageSize` 缺省默认 20，校验非法分页参数 |
+| `0006-natural-image-sort.patch` | P1-10 | 章节图片与 OPDS 图片按自然顺序排序（1, 2, 10） |
 
-也可以直接使用你有权访问的私有后端镜像仓：
+`Dockerfile` 会在镜像构建阶段逐条执行 `git apply --check` 和 `git apply`。任意补丁校验或
+应用失败都会让 `docker build` 立即失败，不会继续生成“看起来打了补丁”的镜像。如果设置了
+`SMANGA_ADONIS_APPLY_PATCH=true` 但目录中没有 `*.patch`，构建同样会失败。
 
-```bash
-docker build \
-  --build-arg SMANGA_ADONIS_REPO=https://github.com/<account>/<private-repo>.git \
-  --build-arg SMANGA_ADONIS_COMMIT=<full-sha> \
-  --build-arg SMANGA_ADONIS_APPLY_PATCH=false \
-  -t smanga-nodejs:julao-smanga .
-```
+## 构建前依赖
+
+- Docker（能够执行 `docker build`）
+- 如果仓库中没有已构建的 `dist/docker`：Node.js + npm，以及可访问 npm registry 的网络
+  - 可设置 `SMANGA_NPM_REGISTRY=https://registry.npmmirror.com` 切换镜像源
+  - 可设置 `npm_config_fetch_timeout=600000` 增加超时
+- Docker 构建阶段需要访问 GitHub（克隆后端）、npm registry（安装依赖）
+
+## 隐私/许可证说明
+
+`.gitignore` 已加入 `patches/*.patch`，避免以后无意提交更多后端补丁。当前已跟踪的
+`0001`–`0006` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
+请先移除这些补丁并改用 `SMANGA_ADONIS_APPLY_PATCH=false` 或私有后端仓。
