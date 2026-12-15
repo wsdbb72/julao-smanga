@@ -17,6 +17,7 @@ Smanga 是一个自托管的漫画媒体库与阅读器，受 Emby 和 Plex 启�
 - 没有本机 Node/npm 时，`scripts/build-docker-fork.sh` 会自动使用 `node:22-alpine3.22` 容器执行 `npm ci && npm run build-docker`。
 - `patches/*.patch` 包含后端衍生修改，当前仅供自用/私有部署使用；向公众分发仓库或镜像前，请先取得 `smanga-adonis` 作者授权。`.gitignore` 已忽略新增的 `patches/*.patch`，避免意外提交更多补丁。
 - 如不使用本仓库补丁，可删除 `patches/*.patch` 并设置 `SMANGA_ADONIS_APPLY_PATCH=false`，或通过 build args 指向自己的私有后端仓库。
+- 本 fork 的 Docker 镜像发布在 Docker Hub：[`wsdbb72/julao-smanga`](https://hub.docker.com/r/wsdbb72/julao-smanga)，推送 `latest` 与 `sha-<短提交>` 标签。镜像包含已应用补丁的后端运行时，公开推送前请自行确认 `smanga-adonis` 的授权范围；如需私有，请在 Docker Hub 仓库设置中改为 Private。
 
 ### Issue 2/3 运维脚本
 
@@ -44,6 +45,20 @@ npm_config_fetch_timeout=600000 \
   ./scripts/build-docker-fork.sh smanga-nodejs:fork-20261215
 ```
 
+### 推送到 Docker Hub
+
+GitHub Actions 工作流 `Build julao-smanga Docker image` 会在手动触发时可选地推送镜像：
+
+1. 在仓库 **Settings → Secrets and variables → Actions** 添加 `DOCKERHUB_TOKEN`（Docker Hub 账号 `wsdbb72` 的 Access Token，与 MusicOps 仓库使用同一个 token 即可）。
+2. 打开 **Actions → Build julao-smanga Docker image → Run workflow**，勾选 `push_dockerhub`，按需修改 `dockerhub_tag`（默认 `latest`）。
+3. 测试通过后会推送 `wsdbb72/julao-smanga:<dockerhub_tag>` 与 `wsdbb72/julao-smanga:sha-<12位提交>`。
+
+也可以直接拉取：
+
+```bash
+docker pull wsdbb72/julao-smanga:latest
+```
+
 ## 主要功能
 
 - **媒体库与存储根**。一个媒体库可以包含多个本地或网盘目录，也可以复用同一个存储根。配置完成后可先试扫描，核对识别到的漫画与章节。
@@ -67,7 +82,7 @@ npm_config_fetch_timeout=600000 \
 ```yaml
 services:
   smanga:
-    image: lkw199711/smanga-nodejs:latest
+    image: wsdbb72/julao-smanga:latest
     container_name: smanga
     ports:
       - "9797:9797"
@@ -90,7 +105,7 @@ docker compose logs --tail=100 smanga
 
 `./data` 保存配置、SQLite 数据库、封面等应用数据。升级前先备份这个目录。如果使用外部 PostgreSQL，也要单独备份数据库。 [备份与升级](https://lkw199711.github.io/smanga/maintenance/upgrade.html)
 
-Docker Hub 拉取较慢时，可将 `image` 换成 `registry.cn-hangzhou.aliyuncs.com/lkw199711/smanga-nodejs:latest`。
+如使用上游官方镜像且 Docker Hub 拉取较慢，可将 `image` 换成 `registry.cn-hangzhou.aliyuncs.com/lkw199711/smanga-nodejs:latest`（该镜像不包含本 fork 的补丁）。
 
 ### 飞牛 fnOS 与网盘
 
