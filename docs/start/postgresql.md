@@ -10,6 +10,8 @@
 SMANGA_DB_PASSWORD=replace-with-a-generated-password
 ```
 
+> 已有 `postgres` 数据卷时，PostgreSQL 不会用 `POSTGRES_PASSWORD` 修改数据库内已存在的密码：请把 `.env` 的 `SMANGA_DB_PASSWORD` 设为该数据库当前密码（或先在数据库里修改密码），否则 Smanga 会连接失败。
+
 ## 配置两个服务
 
 ```yaml

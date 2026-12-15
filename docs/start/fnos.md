@@ -18,6 +18,8 @@
 SMANGA_DB_PASSWORD=replace-with-a-generated-password
 ```
 
+> 已有 `postgres_lib` 数据卷时，PostgreSQL 不会自动修改库内已有密码；请把 `.env` 的值设为现有数据库密码（或先在数据库中修改密码）。
+
 后文的 Compose 会同时从 `.env` 读取同一个密码。项目目录中的 `./data` 保存 Smanga 应用数据，`./postgres_lib` 保存数据库。
 
 ```yaml
