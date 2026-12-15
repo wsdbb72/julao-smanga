@@ -1,3 +1,6 @@
+# 使用前在同一目录创建 .env：
+# SMANGA_DB_PASSWORD=<生成的高强度随机密码>
+# 默认不向宿主机发布 PostgreSQL 端口，仅在 Compose 内部网络访问。
 services:
   postgres:
     image: postgres:18
@@ -5,9 +8,11 @@ services:
     environment:
       POSTGRES_DB: smanga
       POSTGRES_USER: smanga
-      POSTGRES_PASSWORD: smanga
-    ports:
-      - "9799:5432"
+      POSTGRES_PASSWORD: "${SMANGA_DB_PASSWORD:?set SMANGA_DB_PASSWORD in .env}"
+    # 默认不发布数据库端口。只有确需从宿主机管理数据库时才取消注释，
+    # 并且只绑定回环地址，不要暴露到不可信网络：
+    # ports:
+    #   - "127.0.0.1:9799:5432"
     volumes:
       - ./postgres_lib:/var/lib/postgresql
       - ./postgres_log:/var/log/postgresql
@@ -25,7 +30,7 @@ services:
       DB_HOST: postgres
       DB_PORT: 5432
       DB_USERNAME: smanga
-      DB_PASSWORD: smanga
+      DB_PASSWORD: "${SMANGA_DB_PASSWORD:?set SMANGA_DB_PASSWORD in .env}"
       DB_DATABASE: smanga
       PUID: 0
       PGID: 0

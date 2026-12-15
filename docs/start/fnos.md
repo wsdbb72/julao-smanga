@@ -12,7 +12,13 @@
 
 ## 飞牛专用 Compose 示例
 
-将两处 `replace-with-your-password` 换成同一个数据库密码。项目目录中的 `./data` 保存 Smanga 应用数据，`./postgres_lib` 保存数据库。
+在项目目录创建 `.env`，填入自己生成的高强度随机密码（例如 `openssl rand -hex 24`）：
+
+```dotenv
+SMANGA_DB_PASSWORD=replace-with-a-generated-password
+```
+
+后文的 Compose 会同时从 `.env` 读取同一个密码。项目目录中的 `./data` 保存 Smanga 应用数据，`./postgres_lib` 保存数据库。
 
 ```yaml
 services:
@@ -22,10 +28,10 @@ services:
     environment:
       POSTGRES_DB: smanga
       POSTGRES_USER: smanga
-      POSTGRES_PASSWORD: "replace-with-your-password"
-    # 需要从 Compose 项目外连接数据库时，取消下两行的注释。
+      POSTGRES_PASSWORD: "${SMANGA_DB_PASSWORD:?set SMANGA_DB_PASSWORD in .env}"
+    # 默认不向宿主机发布数据库端口。仅本机管理时可取消注释并绑定回环地址：
     # ports:
-    #   - "9799:5432"
+    #   - "127.0.0.1:9799:5432"
     volumes:
       - ./postgres_lib:/var/lib/postgresql
       - ./postgres_log:/var/log/postgresql
@@ -43,7 +49,7 @@ services:
       DB_HOST: postgres
       DB_PORT: "5432"
       DB_USERNAME: smanga
-      DB_PASSWORD: "replace-with-your-password"
+      DB_PASSWORD: "${SMANGA_DB_PASSWORD:?set SMANGA_DB_PASSWORD in .env}"
       DB_DATABASE: smanga
       WEB_PORT: "9797"
       PUID: "0"

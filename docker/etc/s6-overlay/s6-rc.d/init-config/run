@@ -29,6 +29,12 @@ case "$DB_TYPE" in
         ;;
 esac
 
+# 将数据库 URL 中的用户/密码/库名做 percent-encoding，避免 @ : / # % 等字符破坏连接串。
+# 使用镜像内已安装的 jq @uri；密码本身仍原样保存在 smanga.json 中。
+urlencode() {
+    jq -rn --arg value "$1" '$value|@uri'
+}
+
 if [ ! -f /app/adonis/.env ]; then
     cat > /app/adonis/.env << EOF
 TZ=UTC
@@ -161,13 +167,16 @@ PASSWORD=$(jq -r '.sql.password' "$CONFIG_FILE")
 DATABASE=$(jq -r '.sql.database' "$CONFIG_FILE")
 FILE=$(jq -r '.sql.file' "$CONFIG_FILE")
 
-# 拼接数据库连接字符串
+# 拼接数据库连接字符串（用户名、密码、库名必须 percent-encoding）
+USERNAME_URL=$(urlencode "$USERNAME")
+PASSWORD_URL=$(urlencode "$PASSWORD")
+DATABASE_URL=$(urlencode "$DATABASE")
 if [ "$CLIENT" == "mysql" ]; then
-  DB_URL="mysql://$USERNAME:$PASSWORD@$HOST:$PORT/$DATABASE"
+  DB_URL="mysql://$USERNAME_URL:$PASSWORD_URL@$HOST:$PORT/$DATABASE_URL"
   VAR_NAME="DB_URL_MYSQL"
   SCHEMA_PATH="./prisma/mysql/schema.prisma"
 elif [ "$CLIENT" == "pgsql" ] || [ "$CLIENT" == "postgresql" ]; then
-  DB_URL="postgresql://$USERNAME:$PASSWORD@$HOST:$PORT/$DATABASE"
+  DB_URL="postgresql://$USERNAME_URL:$PASSWORD_URL@$HOST:$PORT/$DATABASE_URL"
   VAR_NAME="DB_URL_POSTGRESQL"
   SCHEMA_PATH="./prisma/pgsql/schema.prisma"
 elif [ "$CLIENT" == "sqlite" ]; then

@@ -53,6 +53,8 @@ services:
 - `postgres` 是同一 Compose 网络中的数据库服务名。Smanga 从容器内连接 `postgres:5432`。
 - `./postgres` 保存 PostgreSQL 数据，`./data` 保存 Smanga 的应用数据。示例使用 PostgreSQL 18 的数据卷位置。 [PostgreSQL 镜像数据目录](https://github.com/docker-library/docs/blob/master/postgres/README.md#pgdata)
 - 把 `/mnt/manga` 换成宿主机上的实际漫画目录，在 Smanga 中填写容器内的 `/manga`。使用飞牛网盘时，按 [飞牛 fnOS](./fnos.md) 添加实际映射。
+- 示例只为 `smanga` 发布 `9797` 端口，**不向宿主机发布 PostgreSQL 的 5432 端口**。数据库通过同一 Compose 内部网络访问；不要把数据库端口暴露到不可信网络。确需从宿主机连接时，只绑定回环地址并使用只读/专用账号，例如 `127.0.0.1:9799:5432`。
+- 必须使用自己生成的高强度随机密码（例如 `openssl rand -hex 24`），并通过项目目录的 `.env` 同时提供给 `postgres` 和 `smanga`；不要使用仓库示例值或固定密码。`.env` 不应提交到版本库。
 
 ## 启动和检查
 

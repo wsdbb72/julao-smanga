@@ -11,6 +11,15 @@ on:
       - 'docker/**'
       - 'patches/**'
       - 'scripts/**'
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'vite.config.ts'
+      - 'tsconfig.json'
+      - 'babel.config.js'
+      - '.env.docker'
+      - 'docker-compose*.yml'
+      - 'docker-compose-pgsql.yml'
       - '.github/workflows/docker-fork.yml'
       - 'package.json'
       - 'package-lock.json'
@@ -21,6 +30,15 @@ on:
       - 'docker/**'
       - 'patches/**'
       - 'scripts/**'
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'vite.config.ts'
+      - 'tsconfig.json'
+      - 'babel.config.js'
+      - '.env.docker'
+      - 'docker-compose*.yml'
+      - 'docker-compose-pgsql.yml'
       - '.github/workflows/docker-fork.yml'
       - 'package.json'
       - 'package-lock.json'
@@ -32,6 +50,20 @@ jobs:
   docker-build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: smanga
+          POSTGRES_PASSWORD: 'p@ss:/#%25word'
+          POSTGRES_DB: smanga
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd "pg_isready -U smanga -d smanga"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -44,11 +76,15 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - name: Validate shell scripts
+      - name: Validate shell scripts and Compose examples
         run: |
           set -euo pipefail
           bash -n scripts/build-docker-fork.sh
           bash -n docker/etc/s6-overlay/s6-rc.d/init-config/run
+          for file in docker-compose.yml docker-compose-pgsql.yml; do
+            SMANGA_DB_PASSWORD='ci-generated-password' docker compose -f "$file" config --format json > "/tmp/${file}.json"
+            python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); p=c["services"]["postgres"]; s=c["services"]["smanga-nodejs"]; assert not p.get("ports"); assert p["environment"]["POSTGRES_PASSWORD"]=="ci-generated-password"; assert s["environment"]["DB_PASSWORD"]=="ci-generated-password"' "/tmp/${file}.json"
+          done
 
       - name: Build Docker image
         run: |
@@ -91,6 +127,48 @@ jobs:
               -exec chown -h 0:0 {} +
             test -z "$(find /tmp/owner-check/app -xdev \( ! -user 0 -o ! -group 0 \) -print -quit)"
             echo "Scheme B selective ownership update OK"
+
+            # URL 特殊字符编码函数自检（与 init-config 中使用同一 jq @uri 逻辑）。
+            ENCODED=$(jq -rn --arg v "p@ss:/#%25word" "\$v|@uri")
+            test "$ENCODED" = "p%40ss%3A%2F%23%2525word"
+            echo "URL credential encoding OK"
+
             test -f /app/adonis/backfill-chapter-metadata.mjs
             node --check /app/adonis/backfill-chapter-metadata.mjs
           '
+
+      - name: Test PostgreSQL special-character password startup
+        run: |
+          set -euo pipefail
+          TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
+          docker rm -f smanga-pg-ci >/dev/null 2>&1 || true
+          docker run -d --name smanga-pg-ci --network host \
+            -e DB_TYPE=pgsql \
+            -e DB_HOST=127.0.0.1 \
+            -e DB_PORT=54329 \
+            -e DB_USERNAME=smanga \
+            -e 'DB_PASSWORD=p@ss:/#%25word' \
+            -e DB_DATABASE=smanga \
+            -e PUID=0 -e PGID=0 \
+            "$TAG" >/dev/null
+          ok=0
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9797/api/deploy/status || true)
+            if [ "$code" = "200" ]; then ok=1; break; fi
+            if docker logs smanga-pg-ci 2>&1 | grep -Eq 'Failed to generate Prisma Client|Failed to apply database migrations|Prisma Client check failed'; then
+              docker logs smanga-pg-ci
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$ok" != "1" ]; then
+            docker logs smanga-pg-ci
+            exit 1
+          fi
+          docker logs smanga-pg-ci 2>&1 | grep -E 'Prisma Client|Ownership|PostgreSQL' || true
+          echo 'PostgreSQL special-character password migration OK'
+          docker rm -f smanga-pg-ci >/dev/null 2>&1 || true
+
+      - name: Cleanup PostgreSQL password test container
+        if: always()
+        run: docker rm -f smanga-pg-ci >/dev/null 2>&1 || true
