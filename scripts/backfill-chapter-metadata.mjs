@@ -75,6 +75,9 @@ async function main() {
   let mediaFixed = 0
   let picNumFixed = 0
   let failed = 0
+  const deletedSkipped = includeDeleted
+    ? 0
+    : await prisma.chapter.count({ where: { deleteFlag: { not: 0 } } })
 
   while (true) {
     const rows = await prisma.chapter.findMany({
@@ -143,7 +146,7 @@ async function main() {
   }
 
   console.log(
-    `done scanned=${scanned} mediaFixed=${mediaFixed} picNumFixed=${picNumFixed} failed=${failed}` +
+    `done scanned=${scanned} mediaFixed=${mediaFixed} picNumFixed=${picNumFixed} failed=${failed} deletedSkipped=${deletedSkipped}` +
       `${dryRun ? ' (dry-run)' : ''}${includeDeleted ? ' (include-deleted)' : ' (active-only)'}`
   )
   if (failed > 0) process.exitCode = 1
