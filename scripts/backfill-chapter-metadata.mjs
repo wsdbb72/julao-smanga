@@ -9,6 +9,9 @@
  *   set -a && . ./.env && set +a
  *   node backfill-chapter-metadata.mjs --dry-run
  *   node backfill-chapter-metadata.mjs
+ *   node backfill-chapter-metadata.mjs --include-deleted   # 仅排查历史删除记录时使用
+ *
+ * 默认只处理 deleteFlag=0 的活章节，避免已删除章节产生大量无意义噪音并拖慢执行。
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -20,6 +23,7 @@ const AdmZip = require('adm-zip')
 
 const args = new Set(process.argv.slice(2))
 const dryRun = args.has('--dry-run')
+const includeDeleted = args.has('--include-deleted')
 const prisma = new PrismaClient()
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.svg', '.webp'])
 const ZIP_EXTENSIONS = new Set(['.zip', '.cbz', '.epub'])
@@ -74,7 +78,11 @@ async function main() {
 
   while (true) {
     const rows = await prisma.chapter.findMany({
-      where: { chapterId: { gt: cursor } },
+      where: {
+        chapterId: { gt: cursor },
+        // 默认只扫描活章节；--include-deleted 时才包含历史已删章节。
+        ...(includeDeleted ? {} : { deleteFlag: 0 }),
+      },
       orderBy: { chapterId: 'asc' },
       take: 500,
       select: {
@@ -85,6 +93,7 @@ async function main() {
         chapterPath: true,
         chapterType: true,
         picNum: true,
+        deleteFlag: true,
         manga: { select: { mediaId: true, mangaName: true } },
       },
     })
@@ -134,7 +143,8 @@ async function main() {
   }
 
   console.log(
-    `done scanned=${scanned} mediaFixed=${mediaFixed} picNumFixed=${picNumFixed} failed=${failed}${dryRun ? ' (dry-run)' : ''}`
+    `done scanned=${scanned} mediaFixed=${mediaFixed} picNumFixed=${picNumFixed} failed=${failed}` +
+      `${dryRun ? ' (dry-run)' : ''}${includeDeleted ? ' (include-deleted)' : ' (active-only)'}`
   )
   if (failed > 0) process.exitCode = 1
 }

@@ -28,6 +28,8 @@ Smanga 是一个自托管的漫画媒体库与阅读器，受 Emby 和 Plex 启�
   ```bash
   docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node backfill-chapter-metadata.mjs --dry-run'
   docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node backfill-chapter-metadata.mjs'
+  # 仅排查历史删除章节时加 --include-deleted；默认只处理 deleteFlag=0 的活章节
+  docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node backfill-chapter-metadata.mjs --dry-run --include-deleted'
   ```
 - 以后扫描新章节时：`.cbr` 按 `rar` 入库；`.zip/.cbz/.epub` 新章节直接写入 `picNum`；进入扫描任务的旧章节若 `picNum` 为空会自动补数，并修正 `chapter.mediaId` 与 `manga.mediaId` 不一致的问题。
 
