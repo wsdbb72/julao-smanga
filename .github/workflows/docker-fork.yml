@@ -2,6 +2,17 @@ name: Build julao-smanga Docker image
 
 on:
   workflow_dispatch:
+    inputs:
+      push_dockerhub:
+        description: 'Push built image to Docker Hub (requires DOCKER_USERNAME/DOCKER_PASSWORD secrets)'
+        required: false
+        default: false
+        type: boolean
+      dockerhub_tag:
+        description: 'Primary Docker Hub tag (latest by default)'
+        required: false
+        default: latest
+        type: string
   push:
     branches:
       - electron
@@ -172,3 +183,38 @@ jobs:
       - name: Cleanup PostgreSQL password test container
         if: always()
         run: docker rm -f smanga-pg-ci >/dev/null 2>&1 || true
+
+      - name: Verify Docker Hub credentials
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.push_dockerhub }}
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKER_USERNAME || secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_PASSWORD: ${{ secrets.DOCKER_PASSWORD || secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_PASSWORD" ]; then
+            echo '::error::Docker Hub secrets missing: set DOCKER_USERNAME and DOCKER_PASSWORD (or DOCKERHUB_USERNAME and DOCKERHUB_TOKEN) in repo Actions secrets.'
+            exit 1
+          fi
+
+      - name: Login to Docker Hub
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.push_dockerhub }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME || secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD || secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push image to Docker Hub
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.push_dockerhub }}
+        env:
+          DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY || 'wsdbb72/julao-smanga' }}
+          DOCKERHUB_TAG: ${{ inputs.dockerhub_tag || 'latest' }}
+        run: |
+          set -euo pipefail
+          TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
+          SHORT_SHA="${GITHUB_SHA::12}"
+          IMAGE="${DOCKERHUB_REPOSITORY}"
+          echo "Pushing ${IMAGE}:${DOCKERHUB_TAG} and ${IMAGE}:sha-${SHORT_SHA}"
+          docker tag "$TAG" "${IMAGE}:${DOCKERHUB_TAG}"
+          docker tag "$TAG" "${IMAGE}:sha-${SHORT_SHA}"
+          docker push "${IMAGE}:${DOCKERHUB_TAG}"
+          docker push "${IMAGE}:sha-${SHORT_SHA}"
