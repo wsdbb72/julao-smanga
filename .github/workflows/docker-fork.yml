@@ -109,6 +109,7 @@ jobs:
           node --check scripts/backfill-chapter-metadata.mjs
           node --check scripts/audit-data-quality.mjs
           node --check scripts/ci-verify-mysql-latest.mjs
+          node --check scripts/ci-verify-archives.mjs
           for file in docker-compose.yml docker-compose-pgsql.yml; do
             SMANGA_DB_PASSWORD='ci-generated-password' docker compose -f "$file" config --format json > "/tmp/${file}.json"
             python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); p=c["services"]["postgres"]; s=c["services"]["smanga-nodejs"]; assert not p.get("ports"); assert p["environment"]["POSTGRES_PASSWORD"]=="ci-generated-password"; assert s["environment"]["DB_PASSWORD"]=="ci-generated-password"' "/tmp/${file}.json"
@@ -175,6 +176,18 @@ jobs:
             done
             echo "manga latest index migrations present for mysql/pgsql/sqlite"
           '
+
+      - name: Verify RAR and 7z extraction inside image
+        run: |
+          set -euo pipefail
+          TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
+          curl -fsSL https://raw.githubusercontent.com/YuJianrong/node-unrar.js/master/testFiles/FolderTest.rar -o /tmp/FolderTest.rar
+          docker run --rm \
+            -v "$PWD/scripts/ci-verify-archives.mjs:/app/adonis/ci-verify-archives.mjs:ro" \
+            -v /tmp/FolderTest.rar:/tmp/FolderTest.rar:ro \
+            --entrypoint node \
+            "$TAG" /app/adonis/ci-verify-archives.mjs
+          rm -f /tmp/FolderTest.rar
 
       - name: Test PostgreSQL special-character password startup
         run: |

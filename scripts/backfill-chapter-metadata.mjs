@@ -2,7 +2,7 @@
 /**
  * 修复历史迁移遗留的章节数据：
  * 1. chapter.mediaId 与 manga.mediaId 不一致 → 以 manga 为准修正；
- * 2. zip/cbz/epub 章节 picNum 为 NULL/0 → 统计压缩包内有效图片数并回填。
+ * 2. zip/cbz/epub、rar/cbr、7z 及 img/image 目录章节 picNum 为 NULL/0 → 统计有效图片数并回填。
  *
  * 用法（容器内）：
  *   cd /app/adonis
@@ -28,6 +28,8 @@ const includeDeleted = args.has('--include-deleted')
 const prisma = new PrismaClient()
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.svg', '.webp'])
 const ZIP_EXTENSIONS = new Set(['.zip', '.cbz', '.epub'])
+const RAR_EXTENSIONS = new Set(['.rar', '.cbr'])
+const DIRECTORY_CHAPTER_TYPES = new Set(['img', 'image'])
 const MEDIA_UPDATE_BATCH_SIZE = 500
 const MEDIA_UPDATE_FLUSH_THRESHOLD = 2000
 
@@ -76,6 +78,52 @@ function countZipImages(filePath) {
   return zip
     .getEntries()
     .filter((entry) => !entry.isDirectory && isImageEntry(entry.entryName || entry.name || '')).length
+}
+
+function countDirectoryImages(dirPath) {
+  let count = 0
+  const walk = (dir) => {
+    let entries
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (entry.name === '__MACOSX' || entry.name.startsWith('.')) continue
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.isFile() && IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) count++
+    }
+  }
+  walk(dirPath)
+  return count
+}
+
+async function countRarImages(filePath) {
+  const unrar = require('node-unrar-js')
+  const extractor = await unrar.createExtractorFromFile({ filepath: filePath })
+  const list = extractor.getFileList()
+  let count = 0
+  for (const header of list.fileHeaders || []) {
+    if (header.flags?.directory) continue
+    if (isImageEntry(header.name || '')) count++
+  }
+  return count
+}
+
+async function count7zImages(filePath) {
+  const Seven = require('node-7z')
+  const files = await new Promise((resolve, reject) => {
+    const entries = []
+    const stream = Seven.list(filePath)
+    stream.on('data', (entry) => {
+      if (entry?.file) entries.push(entry.file)
+    })
+    stream.on('end', () => resolve(entries))
+    stream.on('error', (error) => reject(error))
+  })
+  return files.filter((name) => isImageEntry(name)).length
 }
 
 function resolveChapterFile(chapter, pathRecord) {
@@ -158,8 +206,21 @@ async function main() {
       }
 
       const isMissingPicNum = row.picNum == null || row.picNum === 0
+      if (!isMissingPicNum) continue
+
+      const type = String(row.chapterType || '').toLowerCase()
       const ext = path.extname(row.chapterPath || '').toLowerCase()
-      if (!isMissingPicNum || row.chapterType !== 'zip' || !ZIP_EXTENSIONS.has(ext)) continue
+      const mode =
+        ['zip', 'cbz'].includes(type) && ZIP_EXTENSIONS.has(ext)
+          ? 'zip'
+          : ['rar', 'cbr'].includes(type) && RAR_EXTENSIONS.has(ext)
+            ? 'rar'
+            : type === '7z' && ext === '.7z'
+              ? '7z'
+              : DIRECTORY_CHAPTER_TYPES.has(type)
+                ? 'directory'
+                : null
+      if (!mode) continue
 
       const filePath = resolveChapterFile(row, pathMap.get(row.pathId))
       if (!filePath || !fs.existsSync(filePath)) {
@@ -169,7 +230,14 @@ async function main() {
       }
 
       try {
-        const count = countZipImages(filePath)
+        let count = 0
+        if (mode === 'zip') count = countZipImages(filePath)
+        else if (mode === 'rar') count = await countRarImages(filePath)
+        else if (mode === '7z') count = await count7zImages(filePath)
+        else {
+          if (!fs.statSync(filePath).isDirectory()) continue
+          count = countDirectoryImages(filePath)
+        }
         console.log(`[picNum] chapter ${row.chapterId} (${row.manga?.mangaName || row.mangaId}): ${count}`)
         if (!dryRun && count > 0) {
           await prisma.chapter.update({

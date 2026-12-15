@@ -72,7 +72,8 @@ RUN apk add --no-cache \
         shadow \
         tzdata \
         jq \
-        s6-overlay
+        s6-overlay \
+        7zip
 
 ARG SMANGA_DB_CLIENT=mysql
 RUN cd /app/adonis && \
