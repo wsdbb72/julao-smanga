@@ -205,6 +205,10 @@ jobs:
             exit 1
           fi
           docker logs smanga-pg-ci 2>&1 | grep -E 'Prisma Client|Ownership|PostgreSQL' || true
+          sleep 1
+          docker logs smanga-pg-ci 2>&1 | grep -E '\[startup\]|\[timing\]' || true
+          docker logs smanga-pg-ci 2>&1 | grep -q '\[startup\] HTTP ready in'
+          docker logs smanga-pg-ci 2>&1 | grep -q '\[timing\] first request total='
           echo 'PostgreSQL special-character password migration OK'
           docker rm -f smanga-pg-ci >/dev/null 2>&1 || true
 
