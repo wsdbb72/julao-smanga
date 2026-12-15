@@ -207,7 +207,7 @@ jobs:
           for i in $(seq 1 60); do
             code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9797/api/deploy/status || true)
             if [ "$code" = "200" ]; then ok=1; break; fi
-            if docker logs smanga-pg-ci 2>&1 | grep -Eq 'Failed to generate Prisma Client|Failed to apply database migrations|Prisma Client check failed'; then
+            if docker logs smanga-pg-ci 2>&1 | grep -E 'Failed to generate Prisma Client|Failed to apply database migrations|Prisma Client check failed' >/dev/null; then
               docker logs smanga-pg-ci
               exit 1
             fi
@@ -219,9 +219,10 @@ jobs:
           fi
           docker logs smanga-pg-ci 2>&1 | grep -E 'Prisma Client|Ownership|PostgreSQL' || true
           sleep 1
-          docker logs smanga-pg-ci 2>&1 | grep -E '\[startup\]|\[timing\]' || true
-          docker logs smanga-pg-ci 2>&1 | grep -q '\[startup\] HTTP ready in'
-          docker logs smanga-pg-ci 2>&1 | grep -q '\[timing\] first request total='
+          docker logs smanga-pg-ci > /tmp/smanga-pg-ci.log 2>&1 || true
+          grep -E '\[startup\]|\[timing\]' /tmp/smanga-pg-ci.log || true
+          grep -q '\[startup\] HTTP ready in' /tmp/smanga-pg-ci.log
+          grep -q '\[timing\] first request total=' /tmp/smanga-pg-ci.log
           echo 'PostgreSQL special-character password migration OK'
           docker rm -f smanga-pg-ci >/dev/null 2>&1 || true
 
