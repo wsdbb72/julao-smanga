@@ -1,0 +1,368 @@
+From c8d7a8e4e28b01aef123661e1ffdf072f39acc7d Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 02:42:58 +0800
+Subject: [PATCH] fix(issue-10): deterministic chapter ordering and robust
+ chapter numbers
+
+---
+ app/controllers/chapters_controller.ts        | 10 ++--
+ app/controllers/latests_controller.ts         |  4 +-
+ app/controllers/opds_controller.ts            |  2 +-
+ app/controllers/p2p/p2p_serve_controller.ts   |  2 +-
+ app/controllers/searches_controller.ts        |  4 +-
+ app/controllers/shares_controller.ts          |  4 +-
+ app/services/p2p/manifest/manifest_builder.ts |  2 +-
+ app/services/p2p/path_share_resolver.ts       |  2 +-
+ app/services/scan_manga_job.ts                | 26 +++-----
+ app/utils/chapter_number.ts                   | 59 +++++++++++++++++++
+ app/utils/index.ts                            | 11 ++++
+ tests/unit/chapter_number.spec.ts             | 43 ++++++++++++++
+ 12 files changed, 135 insertions(+), 34 deletions(-)
+ create mode 100644 app/utils/chapter_number.ts
+ create mode 100644 tests/unit/chapter_number.spec.ts
+
+diff --git a/app/controllers/chapters_controller.ts b/app/controllers/chapters_controller.ts
+index 32c3249..175e3f5 100644
+--- a/app/controllers/chapters_controller.ts
++++ b/app/controllers/chapters_controller.ts
+@@ -3,7 +3,7 @@ import type { HttpContext } from '@adonisjs/core/http'
+ import prisma from '#start/prisma'
+ import * as fs from 'fs'
+ import * as path from 'path'
+-import { path_compress, order_params, compare_archive_entry_paths, get_config, s_delete } from '#utils/index'
++import { path_compress, chapter_order_params, compare_archive_entry_paths, get_config, s_delete } from '#utils/index'
+ import { TaskPriority } from '#type/index'
+ import { addTask } from '#services/queue_service'
+ import { deleteFileRequested } from '#services/physical_delete_service'
+@@ -131,9 +131,7 @@ export default class ChaptersController {
+           where: { userId },
+         },
+       },
+-      orderBy: {
+-        ...(order && order_params(order)),
+-      },
++      orderBy: chapter_order_params(order),
+     }
+ 
+     const list = await prisma.chapter.findMany(queryParams)
+@@ -175,7 +173,7 @@ export default class ChaptersController {
+           },
+         },
+       },
+-      orderBy: { ...(order && order_params(order)) },
++      orderBy: chapter_order_params(order),
+     }
+ 
+     const [rawList, count] = await Promise.all([
+@@ -232,7 +230,7 @@ export default class ChaptersController {
+ 
+     const chapter = await prisma.chapter.findFirst({
+       where: { mangaId, ...activeChapter },
+-      orderBy: order_params(order),
++      orderBy: chapter_order_params(order),
+     })
+ 
+     return response.json({ code: 200, message: '', data: await resolveLibraryFileRecord(chapter) })
+diff --git a/app/controllers/latests_controller.ts b/app/controllers/latests_controller.ts
+index 5162eaf..0f592ec 100644
+--- a/app/controllers/latests_controller.ts
++++ b/app/controllers/latests_controller.ts
+@@ -195,7 +195,7 @@ export default class LatestsController {
+     if (latest.finish) {
+       const chapters = await prisma.chapter.findMany({
+         where: { mangaId, ...activeChapter },
+-        orderBy: { chapterNumber: 'asc' },
++        orderBy: [{ chapterNumber: 'asc' }, { chapterId: 'asc' }],
+         select: {
+           chapterId: true,
+           chapterNumber: true,
+@@ -339,7 +339,7 @@ export default class LatestsController {
+ 
+     const chapters = await prisma.chapter.findMany({
+       where: { mangaId, ...activeChapter },
+-      orderBy: { chapterNumber: 'asc' },
++      orderBy: [{ chapterNumber: 'asc' }, { chapterId: 'asc' }],
+     })
+     const latestChapterIndex = chapters.findIndex(
+       (chapter) => chapter.chapterId === latest?.chapterId
+diff --git a/app/controllers/opds_controller.ts b/app/controllers/opds_controller.ts
+index f09859f..f80c9fa 100644
+--- a/app/controllers/opds_controller.ts
++++ b/app/controllers/opds_controller.ts
+@@ -625,7 +625,7 @@ export default class OpdsController {
+         where,
+         skip,
+         take: ps,
+-        orderBy: [{ chapterNumber: 'asc' }, { chapterName: 'asc' }],
++        orderBy: [{ chapterNumber: 'asc' }, { chapterName: 'asc' }, { chapterId: 'asc' }],
+       }),
+       prisma.chapter.count({ where }),
+     ])
+diff --git a/app/controllers/p2p/p2p_serve_controller.ts b/app/controllers/p2p/p2p_serve_controller.ts
+index bdebebe..5965c91 100644
+--- a/app/controllers/p2p/p2p_serve_controller.ts
++++ b/app/controllers/p2p/p2p_serve_controller.ts
+@@ -358,7 +358,7 @@ export default class P2PServeController {
+ 
+       const chapters = await prisma.chapter.findMany({
+         where: { mangaId, ...activeChapter },
+-        orderBy: { chapterNumber: 'asc' },
++        orderBy: [{ chapterNumber: 'asc' }, { chapterId: 'asc' }],
+       })
+       const libraryPath = await libraryPathContextForPathId(manga.pathId)
+       for (const chapter of chapters) {
+diff --git a/app/controllers/searches_controller.ts b/app/controllers/searches_controller.ts
+index 1509a5f..5565555 100644
+--- a/app/controllers/searches_controller.ts
++++ b/app/controllers/searches_controller.ts
+@@ -2,7 +2,7 @@ import { activeManga, activeChapter } from '#services/library_visibility'
+ import type { HttpContext } from '@adonisjs/core/http'
+ import prisma from '#start/prisma'
+ import { resolveLibraryFiles } from '#services/library_file_response'
+-import { order_params } from '../utils/index.js'
++import { chapter_order_params, order_params } from '../utils/index.js'
+ import { searchMangaValidator, searchChapterValidator } from '#validators/search'
+ 
+ export default class SearchesController {
+@@ -103,7 +103,7 @@ export default class SearchesController {
+       },
+       skip: (page - 1) * pageSize,
+       take: pageSize,
+-      orderBy: order_params(order, 'chapter'),
++      orderBy: chapter_order_params(order),
+     }
+ 
+     const [list, count] = await Promise.all([
+diff --git a/app/controllers/shares_controller.ts b/app/controllers/shares_controller.ts
+index cb1e62b..29cebee 100644
+--- a/app/controllers/shares_controller.ts
++++ b/app/controllers/shares_controller.ts
+@@ -251,7 +251,7 @@ export default class SharesController {
+       const libraryPath = await libraryPathContextForPathId(mangaFound.pathId)
+       const chapters = await prisma.chapter.findMany({
+         where: { mangaId, ...activeChapter },
+-        orderBy: { chapterNumber: 'asc' },
++        orderBy: [{ chapterNumber: 'asc' }, { chapterId: 'asc' }],
+       })
+       this.addDetectedCovers(chapters, sourceWebsite, libraryPath)
+ 
+@@ -378,7 +378,7 @@ export default class SharesController {
+     const libraryPath = await libraryPathContextForPathId(manga.pathId)
+     const chapters = await prisma.chapter.findMany({
+       where: { mangaId, ...activeChapter },
+-      orderBy: { chapterNumber: 'asc' },
++      orderBy: [{ chapterNumber: 'asc' }, { chapterId: 'asc' }],
+     })
+     this.addDetectedCovers(chapters, sourceWebsite, libraryPath)
+ 
+diff --git a/app/services/p2p/manifest/manifest_builder.ts b/app/services/p2p/manifest/manifest_builder.ts
+index 362d50d..3db586e 100644
+--- a/app/services/p2p/manifest/manifest_builder.ts
++++ b/app/services/p2p/manifest/manifest_builder.ts
+@@ -115,7 +115,7 @@ async function buildDbBackedManifestMangas(
+   const chapters = mangaIds.length
+     ? await prisma.chapter.findMany({
+         where: { mangaId: { in: mangaIds }, ...activeChapter },
+-        orderBy: [{ mangaId: 'asc' }, { chapterNumber: 'asc' }],
++        orderBy: [{ mangaId: 'asc' }, { chapterNumber: 'asc' }, { chapterId: 'asc' }],
+         select: {
+           chapterId: true,
+           mangaId: true,
+diff --git a/app/services/p2p/path_share_resolver.ts b/app/services/p2p/path_share_resolver.ts
+index b013c8f..a6fbd99 100644
+--- a/app/services/p2p/path_share_resolver.ts
++++ b/app/services/p2p/path_share_resolver.ts
+@@ -143,7 +143,7 @@ function estimateImageDirSize(dir: string) {
+ async function resolveChaptersFromDb(mangaId: number) {
+   const rows = await prisma.chapter.findMany({
+     where: { mangaId, ...activeChapter },
+-    orderBy: [{ chapterNumber: 'asc' }, { chapterName: 'asc' }],
++    orderBy: [{ chapterNumber: 'asc' }, { chapterName: 'asc' }, { chapterId: 'asc' }],
+     select: {
+       chapterId: true,
+       chapterName: true,
+diff --git a/app/services/scan_manga_job.ts b/app/services/scan_manga_job.ts
+index acbddca..e7e173b 100644
+--- a/app/services/scan_manga_job.ts
++++ b/app/services/scan_manga_job.ts
+@@ -15,6 +15,7 @@ import {
+ import { S } from '../utils/convertText.js'
+ import { count_zip_images, extract_metadata } from '#utils/unzip'
+ import { archiveTypeFromPath, isZipContainerPath } from '#utils/archive_types'
++import { extract_chapter_number } from '#utils/chapter_number'
+ import { error_log, insert_manga_scan_log } from '#utils/log'
+ import { path as sqlPathType, media as sqlMediaType } from '@prisma/client'
+ import { metaKeyType } from '../type/index.js'
+@@ -1181,26 +1182,15 @@ export default class ScanMangaJob {
+   }
+ 
+   chapter_number(chapterName: string, width: number = 5) {
+-    // 使用正则表达式匹配数字部分及其后面可能的符号 (., -, _)
+-    const match = chapterName.match(/(\d+[\.\-_]*\d*)/)
+-
+-    if (!match) {
+-      // 如果没有匹配到数字部分，为非数字章节分配一个递增的值
+-      if (this.nonNumericChapterCounter === null) {
+-        // 生成初始值 (90, 900, 9000, ...)
+-        this.nonNumericChapterCounter = parseInt('9'.padEnd(width, '0'))
+-      }
+-      const nonNumericValue = (this.nonNumericChapterCounter++).toString()
++    const extracted = extract_chapter_number(chapterName, width)
++    if (extracted) return extracted
+ 
+-      return nonNumericValue.padStart(width, '0')
++    // 解析不到合理章节号时，为非数字章节分配一个递增的兜底值 (90000, 90001, ...)。
++    if (this.nonNumericChapterCounter === null) {
++      this.nonNumericChapterCounter = parseInt('9'.padEnd(width, '0'))
+     }
+-
+-    const [_, numPart] = match
+-
+-    // 将数字部分进行补位，保留符号部分
+-    const paddedNumPart = numPart.replace(/^(\d+)/, (match) => match.padStart(width, '0'))
+-
+-    return paddedNumPart
++    const nonNumericValue = (this.nonNumericChapterCounter++).toString()
++    return nonNumericValue.padStart(width, '0')
+   }
+ 
+   manga_number(mangaName: string, width: number = 3) {
+diff --git a/app/utils/chapter_number.ts b/app/utils/chapter_number.ts
+new file mode 100644
+index 0000000..16b1c27
+--- /dev/null
++++ b/app/utils/chapter_number.ts
+@@ -0,0 +1,59 @@
++/**
++ * 从章节名提取章节号，供扫描与历史数据修复共用。
++ *
++ * 规则：
++ * 1. 先移除 ISO 日期（2022-01-28 等），避免把日期/年份当成章节号；
++ * 2. 优先匹配显式标记（第 12 话、Chapter 12、Vol.3、#12 等）；
++ * 3. 其次匹配开头的数字（"12.5 番外" → 12.5）；
++ * 4. 都不匹配时退回全字符串中第一个非年份数字（兼容 "标题 1000" 这类目录）；
++ * 5. 仍然没有数字时返回 null，由调用方分配非数字章节的兜底序号。
++ *
++ * 返回值为保留小数/连接符、并对首段数字补零的字符串（默认 5 位）。
++ */
++const ISO_DATE_RE = /(?:19|20)\d{2}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}/g
++const YEAR_LIKE_RE = /^(?:19|20)\d{2}$/
++const NUMBER_PART = String.raw`\d+(?:[.\-_]\d+)?`
++
++const EXPLICIT_PATTERNS = [
++  new RegExp(String.raw`第\s*(${NUMBER_PART})`),
++  new RegExp(String.raw`(?:chapter|chap|ch)\.?\s*(${NUMBER_PART})`, 'i'),
++  new RegExp(String.raw`(?:vol|volume)\.?\s*(${NUMBER_PART})`, 'i'),
++  new RegExp(String.raw`(?:no\.?\s*|#)(${NUMBER_PART})`, 'i'),
++  new RegExp(String.raw`(?:话|話|章|卷|巻|集|回)\s*(${NUMBER_PART})`),
++]
++
++function pad_number_part(raw: string, width: number) {
++  return raw.replace(/^(\d+)/, (digits) => digits.padStart(width, '0'))
++}
++
++export function extract_chapter_number(
++  value: string | null | undefined,
++  width: number = 5
++): string | null {
++  const name = String(value ?? '').normalize('NFKC').trim()
++  if (!name) return null
++
++  const cleaned = name.replace(ISO_DATE_RE, ' ')
++
++  for (const pattern of EXPLICIT_PATTERNS) {
++    const match = cleaned.match(pattern)
++    if (match?.[1]) return pad_number_part(match[1], width)
++  }
++
++  const leading = cleaned.match(new RegExp(String.raw`^\s*(${NUMBER_PART})`))
++  if (leading?.[1]) {
++    const raw = leading[1]
++    const rest = cleaned.slice(leading[0].length)
++    // "2021????? ??530 ????"：开头的 2021 更像年份，后面还有 530 时跳过它。
++    if (!(YEAR_LIKE_RE.test(raw) && /\d/.test(rest))) {
++      return pad_number_part(raw, width)
++    }
++  }
++
++  const candidates = (cleaned.match(new RegExp(NUMBER_PART, 'g')) || []).filter(
++    (candidate, _index, all) =>
++      !(YEAR_LIKE_RE.test(candidate) && all.some((item) => item !== candidate && !YEAR_LIKE_RE.test(item)))
++  )
++  if (candidates.length) return pad_number_part(candidates[0], width)
++  return null
++}
+diff --git a/app/utils/index.ts b/app/utils/index.ts
+index 2372e81..8488026 100644
+--- a/app/utils/index.ts
++++ b/app/utils/index.ts
+@@ -255,6 +255,17 @@ export function set_config(config: object) {
+   }
+ }
+ 
++/**
++ * 章节列表排序：同 chapterNumber / chapterName 时用 chapterId 兜底，
++ * 保证分页（OPDS / 主接口）在重复章节号下仍稳定且不丢/不重章节。
++ */
++export function chapter_order_params(order: string = 'asc'): Record<string, 'asc' | 'desc'>[] {
++  const primary = order_params(order, 'chapter') as Record<string, 'asc' | 'desc'>
++  if (!Object.keys(primary).length) return [{ chapterId: 'asc' }]
++  if ('chapterId' in primary) return [primary]
++  return [primary, { chapterId: 'asc' }]
++}
++
+ export function order_params(order: string = 'asc', model: string = 'chapter'): object {
+   const sort = /desc/i.test(order) ? 'desc' : 'asc'
+ 
+diff --git a/tests/unit/chapter_number.spec.ts b/tests/unit/chapter_number.spec.ts
+new file mode 100644
+index 0000000..8ae5c14
+--- /dev/null
++++ b/tests/unit/chapter_number.spec.ts
+@@ -0,0 +1,43 @@
++import { test } from '@japa/runner'
++import { extract_chapter_number } from '#utils/chapter_number'
++import { chapter_order_params } from '#utils/index'
++
++test.group('chapter number extraction', () => {
++  test('recognizes explicit chapter markers and leading numbers', ({ assert }) => {
++    assert.equal(extract_chapter_number('第12话 封面'), '00012')
++    assert.equal(extract_chapter_number('Chapter 12.5'), '00012.5')
++    assert.equal(extract_chapter_number('Vol.3 特别篇'), '00003')
++    assert.equal(extract_chapter_number('#7 番外'), '00007')
++    assert.equal(extract_chapter_number('12 番外'), '00012')
++    assert.equal(extract_chapter_number('One Piece 1000'), '01000')
++    assert.equal(extract_chapter_number('１２ 話'), '00012')
++  })
++
++  test('ignores dates and corrupted path fragments', ({ assert }) => {
++    assert.equal(extract_chapter_number('1.?1? 2021????? ??530 ???? 2022-01-28'), '00001')
++    assert.equal(extract_chapter_number('2021????? ??530 ???? 2022-01-28'), '00530')
++    assert.equal(extract_chapter_number('2022-01-28'), null)
++    assert.equal(extract_chapter_number('番外篇'), null)
++    assert.equal(extract_chapter_number(''), null)
++  })
++
++  test('supports configurable width and year-only names', ({ assert }) => {
++    assert.equal(extract_chapter_number('第12话', 3), '012')
++    assert.equal(extract_chapter_number('2021'), '02021')
++  })
++})
++
++test.group('chapter ordering', () => {
++  test('adds chapterId tie-breaker without overriding explicit chapterId order', ({ assert }) => {
++    assert.deepEqual(chapter_order_params('number desc'), [
++      { chapterNumber: 'desc' },
++      { chapterId: 'asc' },
++    ])
++    assert.deepEqual(chapter_order_params('name asc'), [
++      { chapterName: 'asc' },
++      { chapterId: 'asc' },
++    ])
++    assert.deepEqual(chapter_order_params('asc'), [{ chapterId: 'asc' }])
++    assert.deepEqual(chapter_order_params('id desc'), [{ chapterId: 'desc' }])
++  })
++})
+-- 
+2.50.1 (Apple Git-155)
+

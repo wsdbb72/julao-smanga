@@ -65,6 +65,7 @@ COPY --from=builder /smanga-adonis/data-example/config/smanga.json /app/adonis/s
 COPY --from=builder /smanga-adonis/data-example/file /app/adonis/file
 COPY ./dist/docker /app/smanga-website
 COPY --chmod=755 ./scripts/backfill-chapter-metadata.mjs /app/adonis/backfill-chapter-metadata.mjs
+COPY --chmod=755 ./scripts/audit-data-quality.mjs /app/adonis/audit-data-quality.mjs
 
 RUN apk add --no-cache \
         bash \

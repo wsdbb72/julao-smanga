@@ -18,6 +18,9 @@
 | `0008-opds-image-mime.patch` | Issue #1 | `chapterType=image` 的 OPDS acquisition MIME 改为 CBZ；章节图片/下载/封面生成等旧 `image` 目录类型兼容 |
 | `0009-scan-archive-compat.patch` | Issue #2 | `.cbr → rar` 映射；`.mobi` 扫描明确报不支持；ZIP/EPUB 章节扫描/补数写入 `picNum`；修复章节 `mediaId` 与漫画不一致 |
 | `0010-chapter-images-safe-list.patch` | 章节稳定性 | `/chapter-images` 改用安全缓存枚举，坏文件/逃逸 symlink/目录循环不会拖垮整章 |
+| `0011-opds-pdf-mime.patch` | Issue #8 | OPDS PDF 章节 `page/1` 返回 `application/pdf`，不做图片缩图，带 sandbox CSP |
+| `0012-manga-latest-index.patch` | Issue #9 | 为 `manga(deleteFlag, chapterUpdate, updateTime)` 增加 `idxMangaLatest` 迁移（MySQL/PostgreSQL/SQLite） |
+| `0013-chapter-order-number.patch` | Issue #10 | 章节列表统一加 `chapterId` 排序兜底；章节号解析忽略日期/年份并兼容损坏目录名 |
 
 `Dockerfile` 会在镜像构建阶段逐条执行 `git apply --check` 和 `git apply`。任意补丁校验或
 应用失败都会让 `docker build` 立即失败，不会继续生成“看起来打了补丁”的镜像。如果设置了
@@ -36,5 +39,5 @@
 ## 隐私/许可证说明
 
 `.gitignore` 已加入 `patches/*.patch`，避免以后无意提交更多后端补丁。当前已跟踪的
-`0001`–`0010` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
+`0001`–`0013` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
 请先移除这些补丁并改用 `SMANGA_ADONIS_APPLY_PATCH=false` 或私有后端仓。

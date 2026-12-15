@@ -12,6 +12,7 @@
  *   node backfill-chapter-metadata.mjs --include-deleted   # 仅排查历史删除记录时使用
  *
  * 默认只处理 deleteFlag=0 的活章节，避免已删除章节产生大量无意义噪音并拖慢执行。
+ * mediaId 修复按目标 mediaId 分组、每批 500 条 updateMany，大幅减少数据库往返。
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -27,6 +28,37 @@ const includeDeleted = args.has('--include-deleted')
 const prisma = new PrismaClient()
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.svg', '.webp'])
 const ZIP_EXTENSIONS = new Set(['.zip', '.cbz', '.epub'])
+const MEDIA_UPDATE_BATCH_SIZE = 500
+const MEDIA_UPDATE_FLUSH_THRESHOLD = 2000
+
+function chunk(values, size) {
+  const chunks = []
+  for (let i = 0; i < values.length; i += size) chunks.push(values.slice(i, i + size))
+  return chunks
+}
+
+/**
+ * 把 mediaId 修复按目标 mediaId 分组后用 updateMany 批量落库。
+ * 3553 条逐条 update 需要 25-30 分钟；按 500 条一批只需个位数到两位数查询。
+ */
+async function flushMediaFixes(pendingMediaFixes, activeOnly) {
+  let batches = 0
+  for (const [mediaId, chapterIds] of pendingMediaFixes) {
+    for (const batch of chunk(chapterIds, MEDIA_UPDATE_BATCH_SIZE)) {
+      await prisma.chapter.updateMany({
+        where: {
+          chapterId: { in: batch },
+          ...(activeOnly ? { deleteFlag: 0 } : {}),
+        },
+        data: { mediaId },
+      })
+      batches++
+      console.log(`[mediaId] batch ${batch.length} chapters -> mediaId ${mediaId}`)
+    }
+  }
+  pendingMediaFixes.clear()
+  return batches
+}
 
 function isImageEntry(entryName) {
   const normalized = String(entryName || '')
@@ -73,8 +105,11 @@ async function main() {
   let cursor = 0
   let scanned = 0
   let mediaFixed = 0
+  let mediaBatches = 0
   let picNumFixed = 0
   let failed = 0
+  const pendingMediaFixes = new Map()
+  let pendingMediaCount = 0
   const deletedSkipped = includeDeleted
     ? 0
     : await prisma.chapter.count({ where: { deleteFlag: { not: 0 } } })
@@ -108,13 +143,18 @@ async function main() {
 
       if (row.manga && row.mediaId !== row.manga.mediaId) {
         console.log(`[mediaId] chapter ${row.chapterId}: ${row.mediaId} -> ${row.manga.mediaId}`)
-        if (!dryRun) {
-          await prisma.chapter.update({
-            where: { chapterId: row.chapterId },
-            data: { mediaId: row.manga.mediaId },
-          })
-        }
         mediaFixed++
+        if (!dryRun) {
+          const targetMediaId = row.manga.mediaId
+          const bucket = pendingMediaFixes.get(targetMediaId) || []
+          bucket.push(row.chapterId)
+          pendingMediaFixes.set(targetMediaId, bucket)
+          pendingMediaCount++
+          if (pendingMediaCount >= MEDIA_UPDATE_FLUSH_THRESHOLD) {
+            mediaBatches += await flushMediaFixes(pendingMediaFixes, !includeDeleted)
+            pendingMediaCount = 0
+          }
+        }
       }
 
       const isMissingPicNum = row.picNum == null || row.picNum === 0
@@ -145,8 +185,13 @@ async function main() {
     }
   }
 
+  if (!dryRun && pendingMediaCount > 0) {
+    mediaBatches += await flushMediaFixes(pendingMediaFixes, !includeDeleted)
+    pendingMediaCount = 0
+  }
+
   console.log(
-    `done scanned=${scanned} mediaFixed=${mediaFixed} picNumFixed=${picNumFixed} failed=${failed} deletedSkipped=${deletedSkipped}` +
+    `done scanned=${scanned} mediaFixed=${mediaFixed} mediaBatches=${mediaBatches} picNumFixed=${picNumFixed} failed=${failed} deletedSkipped=${deletedSkipped}` +
       `${dryRun ? ' (dry-run)' : ''}${includeDeleted ? ' (include-deleted)' : ' (active-only)'}`
   )
   if (failed > 0) process.exitCode = 1

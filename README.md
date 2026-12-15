@@ -11,7 +11,7 @@ Smanga 是一个自托管的漫画媒体库与阅读器，受 Emby 和 Plex 启�
 本仓库是 `wsdbb72/julao-smanga`，基于上游 [lkw199711/smanga](https://github.com/lkw199711/smanga) 的 Docker 部署 fork，主仓遵循 GNU GPL v2 许可证。
 
 - `smanga-adonis` 是独立后端仓库，上游 `package.json` 为 `UNLICENSED` 且没有 LICENSE 文件。
-- 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0010`，修复 P0-1、P0-2、P0-3、P0-4、P1-8、P1-10、OPDS `image` 章节 MIME、`.cbr` 类型映射、ZIP/EPUB `picNum` 回填，并优化 OPDS/章节图片缓存、坏链接容错与访问边界。任意补丁校验或应用失败都会中止构建。
+- 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0013`，修复 P0-1、P0-2、P0-3、P0-4、P1-8、P1-10、OPDS `image`/PDF 章节 MIME、`.cbr` 类型映射、ZIP/EPUB `picNum` 回填、章节排序 tie-breaker 与章节号解析，并优化 OPDS/章节图片缓存、`/opds/latest` 索引（`idxMangaLatest`）、坏链接容错与访问边界。任意补丁校验或应用失败都会中止构建。
 - 默认 `SMANGA_DB_CLIENT=mysql`，构建时生成 MySQL 版 Prisma Client；可用 `SMANGA_DB_CLIENT=sqlite` 或 `pgsql` 覆盖。`init-config` 启动时还会校验配置的数据库 provider，只有与镜像内不一致时才重新生成。
 - `init-config` 只在属主确实不同的时候递归 `chown`；`PUID=0/PGID=0` 或属主已经匹配时不会遍历写入 `/app` 和 `/data`，避免 overlayfs/RAID 上卡启动。
 - 没有本机 Node/npm 时，`scripts/build-docker-fork.sh` 会自动使用 `node:22-alpine3.22` 容器执行 `npm ci && npm run build-docker`。
@@ -19,13 +19,13 @@ Smanga 是一个自托管的漫画媒体库与阅读器，受 Emby 和 Plex 启�
 - 如不使用本仓库补丁，可删除 `patches/*.patch` 并设置 `SMANGA_ADONIS_APPLY_PATCH=false`，或通过 build args 指向自己的私有后端仓库。
 - 本 fork 的 Docker 镜像发布在 Docker Hub：[`wsdbb72/julao-smanga`](https://hub.docker.com/r/wsdbb72/julao-smanga)，推送 `latest` 与 `sha-<短提交>` 标签。镜像包含已应用补丁的后端运行时，公开推送前请自行确认 `smanga-adonis` 的授权范围；如需私有，请在 Docker Hub 仓库设置中改为 Private。
 
-### Issue 2/3 运维脚本
+### 运维脚本（Issue 2/3/7/10）
 
 - `.mobi`：不作为原生章节扫描；扫描报告会显示 `UNSUPPORTED_MOBI`。请用 `scripts/mobi2cbz.py` 在宿主机转换为 `.cbz`（需要 Python `mobi` 库），转换后重新扫描即可按 zip 章节入库。
   ```bash
   python3 scripts/mobi2cbz.py /mnt/manga --keep
   ```
-- 历史章节补数/修复：镜像内置 `backfill-chapter-metadata.mjs`，可修复 `chapter.mediaId != manga.mediaId` 以及 `.zip/.cbz/.epub` 章节的 `picNum=NULL/0`。先 dry-run，再执行：
+- 历史章节补数/修复：镜像内置 `backfill-chapter-metadata.mjs`，可修复 `chapter.mediaId != manga.mediaId` 以及 `.zip/.cbz/.epub` 章节的 `picNum=NULL/0`；mediaId 修复按目标 manga 分组、每批 500 条 `updateMany` 批量写入（Issue #7），不再逐条等待数据库往返。先 dry-run，再执行：
   ```bash
   docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node backfill-chapter-metadata.mjs --dry-run'
   docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node backfill-chapter-metadata.mjs'
@@ -33,6 +33,14 @@ Smanga 是一个自托管的漫画媒体库与阅读器，受 Emby 和 Plex 启�
   docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node backfill-chapter-metadata.mjs --dry-run --include-deleted'
   ```
 - 以后扫描新章节时：`.cbr` 按 `rar` 入库；`.zip/.cbz/.epub` 新章节直接写入 `picNum`；进入扫描任务的旧章节若 `picNum` 为空会自动补数，并修正 `chapter.mediaId` 与 `manga.mediaId` 不一致的问题。
+- 数据质量审计/修复（Issue #10）：镜像内置 `audit-data-quality.mjs`，只读输出元数据覆盖、chapterNumber 缺失/0/重复、`??`/乱码样例与 picNum 缺失分布；加 `--fix-chapter-numbers` 可按章节名提取（忽略日期/年份）或按 chapterId 顺序回填 NULL/0 章节号，重复执行幂等。元数据 tag/describe/author 与损坏的 GBK 名称不自动改写（本地 `.smanga`/`series.json`/`ComicInfo.xml` 可在重新扫描时读取；源文件已损坏的 `????` 路径需人工处理）。
+  ```bash
+  # 只读审计
+  docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node audit-data-quality.mjs'
+  # 预览 / 实际修复 chapterNumber NULL/0
+  docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node audit-data-quality.mjs --fix-chapter-numbers --dry-run'
+  docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node audit-data-quality.mjs --fix-chapter-numbers'
+  ```
 
 ```bash
 # 在装有 Docker 的机器上构建；默认 MySQL Prisma Client；无 npm 时自动用 Node 容器构建前端

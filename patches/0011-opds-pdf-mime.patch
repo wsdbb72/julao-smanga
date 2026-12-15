@@ -1,0 +1,67 @@
+From 3596d59deff6da4428b43f069eff0b63f7ae4f0f Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 02:40:12 +0800
+Subject: [PATCH] fix(issue-8): return application/pdf for OPDS pdf chapter
+ pages
+
+---
+ app/controllers/opds_controller.ts        | 14 +++++++++++---
+ app/services/media_file_access_service.ts |  5 +++--
+ 2 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/app/controllers/opds_controller.ts b/app/controllers/opds_controller.ts
+index c5e20bb..f09859f 100644
+--- a/app/controllers/opds_controller.ts
++++ b/app/controllers/opds_controller.ts
+@@ -957,14 +957,22 @@ export default class OpdsController {
+     if (!target) return response.status(404).send('image missing')
+     const imgPath = target.realPath
+ 
++    response.header('Cache-Control', 'private, max-age=300')
++    response.header('X-Content-Type-Options', 'nosniff')
++
++    // PDF 章节的第 1 页直接返回原 PDF：必须使用 application/pdf，且不能尝试按图片缩图。
++    if (located.mimeType === 'application/pdf') {
++      response.header('Content-Type', 'application/pdf')
++      response.header('Content-Security-Policy', 'sandbox')
++      response.stream(fs.createReadStream(imgPath))
++      return response
++    }
++
+     // 可选按 width 缩图 (PSE maxWidth 语义: 不放大, 仅等比缩小)
+     const widthRaw = request.input('width', '')
+     const width = Number(widthRaw)
+     const wantResize = Number.isFinite(width) && width > 0 && width < 10000
+ 
+-    response.header('Cache-Control', 'private, max-age=300')
+-    response.header('X-Content-Type-Options', 'nosniff')
+-
+     if (!wantResize) {
+       const fileType = image_mime(imgPath)
+       response.header('Content-Type', fileType)
+diff --git a/app/services/media_file_access_service.ts b/app/services/media_file_access_service.ts
+index 6678d68..d36bcf1 100644
+--- a/app/services/media_file_access_service.ts
++++ b/app/services/media_file_access_service.ts
+@@ -44,7 +44,7 @@ export type LibraryRoot = {
+ }
+ 
+ type ChapterImagePageResult =
+-  | { ok: true; file: string }
++  | { ok: true; file: string; mimeType?: string }
+   | { ok: false; status: 403 | 404; message: string }
+ 
+ export type ResolvedChapterSource = {
+@@ -616,7 +616,8 @@ export async function resolveChapterImagePage(
+ 
+   if (chapter.chapterType === 'pdf') {
+     if (page !== 1) return { ok: false, status: 404, message: '图片页不存在' }
+-    return { ok: true, file: realChapterPath }
++    // PDF 章节的第 1 页直接返回原 PDF；显式带 MIME，避免上层用图片扩展名推断成 image/jpeg。
++    return { ok: true, file: realChapterPath, mimeType: 'application/pdf' }
+   }
+ 
+   const exclude = pathInfo.exclude || ''
+-- 
+2.50.1 (Apple Git-155)
+

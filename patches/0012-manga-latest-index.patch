@@ -1,0 +1,93 @@
+From dcbcdbe05f5c070e6cf6792f15306e34f35ba7a4 Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 02:40:37 +0800
+Subject: [PATCH] perf(issue-9): add manga latest composite index
+
+---
+ .../migration.sql                                 | 15 +++++++++++++++
+ prisma/mysql/schema.prisma                        |  1 +
+ .../migration.sql                                 |  2 ++
+ prisma/pgsql/schema.prisma                        |  1 +
+ .../migration.sql                                 |  2 ++
+ prisma/sqlite/schema.prisma                       |  1 +
+ 6 files changed, 22 insertions(+)
+ create mode 100644 prisma/mysql/migrations/20261216090000_manga_latest_index/migration.sql
+ create mode 100644 prisma/pgsql/migrations/20261216090000_manga_latest_index/migration.sql
+ create mode 100644 prisma/sqlite/migrations/20261216090000_manga_latest_index/migration.sql
+
+diff --git a/prisma/mysql/migrations/20261216090000_manga_latest_index/migration.sql b/prisma/mysql/migrations/20261216090000_manga_latest_index/migration.sql
+new file mode 100644
+index 0000000..d8727ab
+--- /dev/null
++++ b/prisma/mysql/migrations/20261216090000_manga_latest_index/migration.sql
+@@ -0,0 +1,15 @@
++-- 加速 OPDS /opds/latest 的 deleteFlag=0 过滤与 chapterUpdate/updateTime 倒序排序。
++-- MySQL 没有 CREATE INDEX IF NOT EXISTS，按 20261208090000 迁移的方式做幂等保护。
++SET @ddl = IF(
++  EXISTS (
++    SELECT 1 FROM information_schema.statistics
++    WHERE table_schema = DATABASE()
++      AND table_name = 'manga'
++      AND index_name = 'idxMangaLatest'
++  ),
++  'SELECT 1',
++  'CREATE INDEX `idxMangaLatest` ON `manga`(`deleteFlag`, `chapterUpdate`, `updateTime`)'
++);
++PREPARE add_index FROM @ddl;
++EXECUTE add_index;
++DEALLOCATE PREPARE add_index;
+diff --git a/prisma/mysql/schema.prisma b/prisma/mysql/schema.prisma
+index 76d4771..106e897 100644
+--- a/prisma/mysql/schema.prisma
++++ b/prisma/mysql/schema.prisma
+@@ -204,6 +204,7 @@ model manga {
+ 
+   @@unique([pathId, mangaPath], map: "uniqueMangaPath")
+   @@index([mediaId], map: "mangaMediaId")
++  @@index([deleteFlag, chapterUpdate, updateTime], map: "idxMangaLatest")
+ }
+ 
+ model mangaScanState {
+diff --git a/prisma/pgsql/migrations/20261216090000_manga_latest_index/migration.sql b/prisma/pgsql/migrations/20261216090000_manga_latest_index/migration.sql
+new file mode 100644
+index 0000000..dbe6425
+--- /dev/null
++++ b/prisma/pgsql/migrations/20261216090000_manga_latest_index/migration.sql
+@@ -0,0 +1,2 @@
++-- 加速 OPDS /opds/latest 的 deleteFlag=0 过滤与 chapterUpdate/updateTime 倒序排序。
++CREATE INDEX IF NOT EXISTS "idxMangaLatest" ON "manga"("deleteFlag", "chapterUpdate", "updateTime");
+diff --git a/prisma/pgsql/schema.prisma b/prisma/pgsql/schema.prisma
+index 5127411..b2bb907 100644
+--- a/prisma/pgsql/schema.prisma
++++ b/prisma/pgsql/schema.prisma
+@@ -204,6 +204,7 @@ model manga {
+ 
+   @@unique([pathId, mangaPath], map: "uniqueMangaPath")
+   @@index([mediaId], map: "mangaMediaId")
++  @@index([deleteFlag, chapterUpdate, updateTime], map: "idxMangaLatest")
+ }
+ 
+ model mangaScanState {
+diff --git a/prisma/sqlite/migrations/20261216090000_manga_latest_index/migration.sql b/prisma/sqlite/migrations/20261216090000_manga_latest_index/migration.sql
+new file mode 100644
+index 0000000..dbe6425
+--- /dev/null
++++ b/prisma/sqlite/migrations/20261216090000_manga_latest_index/migration.sql
+@@ -0,0 +1,2 @@
++-- 加速 OPDS /opds/latest 的 deleteFlag=0 过滤与 chapterUpdate/updateTime 倒序排序。
++CREATE INDEX IF NOT EXISTS "idxMangaLatest" ON "manga"("deleteFlag", "chapterUpdate", "updateTime");
+diff --git a/prisma/sqlite/schema.prisma b/prisma/sqlite/schema.prisma
+index 0bdbd7f..3bfe772 100644
+--- a/prisma/sqlite/schema.prisma
++++ b/prisma/sqlite/schema.prisma
+@@ -204,6 +204,7 @@ model manga {
+ 
+   @@unique([pathId, mangaPath], map: "uniqueMangaPath")
+   @@index([mediaId], map: "mangaMediaId")
++  @@index([deleteFlag, chapterUpdate, updateTime], map: "idxMangaLatest")
+ }
+ 
+ model mangaScanState {
+-- 
+2.50.1 (Apple Git-155)
+
