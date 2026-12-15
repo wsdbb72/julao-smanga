@@ -75,6 +75,20 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
+      mysql:
+        image: mysql:8.1
+        env:
+          MYSQL_ROOT_PASSWORD: 'ci-generated-password'
+          MYSQL_DATABASE: smanga
+          MYSQL_USER: smanga
+          MYSQL_PASSWORD: 'ci-generated-password'
+        ports:
+          - 33069:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -usmanga -pci-generated-password --silent"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -92,6 +106,9 @@ jobs:
           set -euo pipefail
           bash -n scripts/build-docker-fork.sh
           bash -n docker/etc/s6-overlay/s6-rc.d/init-config/run
+          node --check scripts/backfill-chapter-metadata.mjs
+          node --check scripts/audit-data-quality.mjs
+          node --check scripts/ci-verify-mysql-latest.mjs
           for file in docker-compose.yml docker-compose-pgsql.yml; do
             SMANGA_DB_PASSWORD='ci-generated-password' docker compose -f "$file" config --format json > "/tmp/${file}.json"
             python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); p=c["services"]["postgres"]; s=c["services"]["smanga-nodejs"]; assert not p.get("ports"); assert p["environment"]["POSTGRES_PASSWORD"]=="ci-generated-password"; assert s["environment"]["DB_PASSWORD"]=="ci-generated-password"' "/tmp/${file}.json"
@@ -153,9 +170,10 @@ jobs:
 
             for provider in mysql pgsql sqlite; do
               test -f "/app/adonis/prisma/$provider/migrations/20261216090000_manga_latest_index/migration.sql"
+              test -f "/app/adonis/prisma/$provider/migrations/20261216120000_manga_latest_covering_index/migration.sql"
               grep -q "idxMangaLatest" "/app/adonis/prisma/$provider/schema.prisma"
             done
-            echo "manga latest index migration present for mysql/pgsql/sqlite"
+            echo "manga latest index migrations present for mysql/pgsql/sqlite"
           '
 
       - name: Test PostgreSQL special-character password startup
@@ -193,6 +211,58 @@ jobs:
       - name: Cleanup PostgreSQL password test container
         if: always()
         run: docker rm -f smanga-pg-ci >/dev/null 2>&1 || true
+
+      - name: Test MySQL startup, covering index and OPDS latest query plan
+        run: |
+          set -euo pipefail
+          TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
+          docker rm -f smanga-mysql-ci >/dev/null 2>&1 || true
+          docker run -d --name smanga-mysql-ci --network host \
+            -e DB_TYPE=mysql \
+            -e DB_HOST=127.0.0.1 \
+            -e DB_PORT=33069 \
+            -e DB_USERNAME=smanga \
+            -e DB_PASSWORD='ci-generated-password' \
+            -e DB_DATABASE=smanga \
+            -e PUID=0 -e PGID=0 \
+            "$TAG" >/dev/null
+          ok=0
+          for i in $(seq 1 90); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9797/api/deploy/status || true)
+            if [ "$code" = "200" ]; then ok=1; break; fi
+            if docker logs smanga-mysql-ci 2>&1 | grep -Eq 'Failed to generate Prisma Client|Failed to apply database migrations|Prisma Client check failed'; then
+              docker logs smanga-mysql-ci
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$ok" != "1" ]; then
+            docker logs smanga-mysql-ci
+            exit 1
+          fi
+          docker logs smanga-mysql-ci 2>&1 | grep -E 'Prisma Client|Ownership|MySQL|Applying migration' || true
+
+          docker cp scripts/ci-verify-mysql-latest.mjs smanga-mysql-ci:/app/adonis/ci-verify-mysql-latest.mjs
+          docker exec smanga-mysql-ci node /app/adonis/ci-verify-mysql-latest.mjs
+
+          curl -fsS -u ci-admin:adminpass 'http://127.0.0.1:9797/api/opds/latest?page=1' -o /tmp/mysql-latest-admin.xml
+          grep -q '<feed' /tmp/mysql-latest-admin.xml
+          grep -q '<opensearch:totalResults>5000</opensearch:totalResults>' /tmp/mysql-latest-admin.xml
+          grep -q 'CI Manga 5000' /tmp/mysql-latest-admin.xml
+          ! grep -q 'CI Deleted Manga' /tmp/mysql-latest-admin.xml
+
+          curl -fsS -u ci-viewer:viewerpass 'http://127.0.0.1:9797/api/opds/latest?page=1' -o /tmp/mysql-latest-viewer.xml
+          grep -q '<feed' /tmp/mysql-latest-viewer.xml
+          grep -q '<opensearch:totalResults>2500</opensearch:totalResults>' /tmp/mysql-latest-viewer.xml
+          grep -q 'CI Manga 5000' /tmp/mysql-latest-viewer.xml
+          ! grep -q 'CI Manga 4999' /tmp/mysql-latest-viewer.xml
+
+          echo 'MySQL migrations, covering index, EXPLAIN and /opds/latest HTTP OK'
+          docker rm -f smanga-mysql-ci >/dev/null 2>&1 || true
+
+      - name: Cleanup MySQL test container
+        if: always()
+        run: docker rm -f smanga-mysql-ci >/dev/null 2>&1 || true
 
       - name: Verify Docker Hub token
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.push_dockerhub }}
