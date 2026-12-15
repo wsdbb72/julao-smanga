@@ -11,12 +11,25 @@ Smanga 是一个自托管的漫画媒体库与阅读器，受 Emby 和 Plex 启�
 本仓库是 `wsdbb72/julao-smanga`，基于上游 [lkw199711/smanga](https://github.com/lkw199711/smanga) 的 Docker 部署 fork，主仓遵循 GNU GPL v2 许可证。
 
 - `smanga-adonis` 是独立后端仓库，上游 `package.json` 为 `UNLICENSED` 且没有 LICENSE 文件。
-- 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0007`，修复 P0-1、P0-2、P0-3、P0-4、P1-8、P1-10，并优化 OPDS/章节图片缓存、坏链接容错与访问边界。任意补丁校验或应用失败都会中止构建。
+- 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0010`，修复 P0-1、P0-2、P0-3、P0-4、P1-8、P1-10、OPDS `image` 章节 MIME、`.cbr` 类型映射、ZIP/EPUB `picNum` 回填，并优化 OPDS/章节图片缓存、坏链接容错与访问边界。任意补丁校验或应用失败都会中止构建。
 - 默认 `SMANGA_DB_CLIENT=mysql`，构建时生成 MySQL 版 Prisma Client；可用 `SMANGA_DB_CLIENT=sqlite` 或 `pgsql` 覆盖。`init-config` 启动时还会校验配置的数据库 provider，只有与镜像内不一致时才重新生成。
 - `init-config` 只在属主确实不同的时候递归 `chown`；`PUID=0/PGID=0` 或属主已经匹配时不会遍历写入 `/app` 和 `/data`，避免 overlayfs/RAID 上卡启动。
 - 没有本机 Node/npm 时，`scripts/build-docker-fork.sh` 会自动使用 `node:22-alpine3.22` 容器执行 `npm ci && npm run build-docker`。
 - `patches/*.patch` 包含后端衍生修改，当前仅供自用/私有部署使用；向公众分发仓库或镜像前，请先取得 `smanga-adonis` 作者授权。`.gitignore` 已忽略新增的 `patches/*.patch`，避免意外提交更多补丁。
 - 如不使用本仓库补丁，可删除 `patches/*.patch` 并设置 `SMANGA_ADONIS_APPLY_PATCH=false`，或通过 build args 指向自己的私有后端仓库。
+
+### Issue 2/3 运维脚本
+
+- `.mobi`：不作为原生章节扫描；扫描报告会显示 `UNSUPPORTED_MOBI`。请用 `scripts/mobi2cbz.py` 在宿主机转换为 `.cbz`（需要 Python `mobi` 库），转换后重新扫描即可按 zip 章节入库。
+  ```bash
+  python3 scripts/mobi2cbz.py /mnt/manga --keep
+  ```
+- 历史章节补数/修复：镜像内置 `backfill-chapter-metadata.mjs`，可修复 `chapter.mediaId != manga.mediaId` 以及 `.zip/.cbz/.epub` 章节的 `picNum=NULL/0`。先 dry-run，再执行：
+  ```bash
+  docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node backfill-chapter-metadata.mjs --dry-run'
+  docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node backfill-chapter-metadata.mjs'
+  ```
+- 以后扫描新章节时：`.cbr` 按 `rar` 入库；`.zip/.cbz/.epub` 新章节直接写入 `picNum`；进入扫描任务的旧章节若 `picNum` 为空会自动补数，并修正 `chapter.mediaId` 与 `manga.mediaId` 不一致的问题。
 
 ```bash
 # 在装有 Docker 的机器上构建；默认 MySQL Prisma Client；无 npm 时自动用 Node 容器构建前端

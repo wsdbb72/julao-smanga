@@ -1,0 +1,107 @@
+From 010ed58165c5934c6032807c16a01432cb32f08f Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 15:14:45 +0800
+Subject: [PATCH] fix(chapters): use safe cached image enumeration in
+ chapter-images
+
+---
+ app/controllers/chapters_controller.ts | 51 +++-----------------------
+ 1 file changed, 5 insertions(+), 46 deletions(-)
+
+diff --git a/app/controllers/chapters_controller.ts b/app/controllers/chapters_controller.ts
+index 175042b..32c3249 100644
+--- a/app/controllers/chapters_controller.ts
++++ b/app/controllers/chapters_controller.ts
+@@ -11,6 +11,7 @@ import { submitLibraryDeletion } from '#services/library_delete_service'
+ import { unzipFile } from '#utils/unzip'
+ import { resolveLibraryFileRecord, resolveLibraryFiles } from '#services/library_file_response'
+ import { resolveReadableSource, type ResourceAvailability } from '#services/library_availability_service'
++import { listChapterImages } from '#services/media_file_access_service'
+ import { isDirectoryChapterType } from '#utils/archive_types'
+ import {
+   LibraryPathError,
+@@ -271,7 +272,7 @@ export default class ChaptersController {
+     if (isDirectoryChapterType(chapter.chapterType)) {
+       // 纯图片章节
+       try {
+-        images = image_files(chapterPath, exclude)
++        images = await listChapterImages(chapterPath, exclude || '')
+       } catch (error) {
+         if (!(error instanceof Error) || !('code' in error)) throw error
+         const source = await resolveReadableSource(pathInfo, chapter.chapterPath, '章节')
+@@ -333,7 +334,7 @@ export default class ChaptersController {
+         where: { chapterId: chapter.chapterId },
+         data: { compressStatus: 'compressed' },
+       })
+-      images = image_files(compressPath, exclude)
++      images = await listChapterImages(compressPath, exclude || '')
+       imagesResponse = {
+         code: 200,
+         message: '',
+@@ -410,7 +411,7 @@ export default class ChaptersController {
+       imagesResponse = { code: 202, message: '', data: [], status: 'compressing' }
+     } else if (compressPathExists) {
+       // 已完成解压缩的章节
+-      images = image_files(compress.compressPath, exclude)
++      images = await listChapterImages(compress.compressPath, exclude || '')
+       imagesResponse = {
+         code: 200,
+         message: '',
+@@ -534,7 +535,7 @@ export default class ChaptersController {
+     }
+ 
+     if (isDirectoryChapterType(chapter.chapterType)) {
+-      const images = image_files(chapterPath, '')
++      const images = await listChapterImages(chapterPath, '')
+       const imagesResponse = {
+         code: 200,
+         message: '',
+@@ -584,45 +585,3 @@ export default class ChaptersController {
+   }
+ }
+ 
+-// 定义支持的图片文件扩展名
+-const imageExtensions = ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.svg', '.webp']
+-
+-function image_files(dirPath: string, exclude: string | null | undefined = ''): string[] {
+-  let imagePaths: string[] = []
+-
+-  // 读取目录下的所有文件和子目录
+-  let files: string[]
+-  try {
+-    files = fs.readdirSync(dirPath)
+-  } catch (_error) {
+-    return imagePaths
+-  }
+-
+-  files.forEach((file: string) => {
+-    const filePath: string = path.join(dirPath, file)
+-    try {
+-      const stat: fs.Stats = fs.statSync(filePath)
+-      if (stat.isDirectory()) {
+-        // 如果是目录, 递归处理
+-        imagePaths = imagePaths.concat(image_files(filePath, exclude))
+-      } else if (imageExtensions.includes(path.extname(file).toLowerCase())) {
+-        // 如果是图片文件, 添加绝对路径到数组
+-        imagePaths.push(filePath)
+-      }
+-    } catch (_error) {
+-      // 跳过无法访问的文件
+-    }
+-  })
+-
+-  // 如果有排除规则，则过滤掉不符合规则的图片
+-  if (exclude) {
+-    try {
+-      const excludeRegex = new RegExp(exclude)
+-      imagePaths = imagePaths.filter((image: string) => !excludeRegex.test(image))
+-    } catch (_error) {
+-      // 正则表达式无效，跳过过滤
+-    }
+-  }
+-
+-  return imagePaths
+-}
+-- 
+2.50.1 (Apple Git-155)
+

@@ -64,6 +64,7 @@ COPY --from=builder /smanga-adonis/prisma /app/adonis/prisma
 COPY --from=builder /smanga-adonis/data-example/config/smanga.json /app/adonis/smanga.json
 COPY --from=builder /smanga-adonis/data-example/file /app/adonis/file
 COPY ./dist/docker /app/smanga-website
+COPY --chmod=755 ./scripts/backfill-chapter-metadata.mjs /app/adonis/backfill-chapter-metadata.mjs
 
 RUN apk add --no-cache \
         bash \

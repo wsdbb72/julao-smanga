@@ -91,4 +91,6 @@ jobs:
               -exec chown -h 0:0 {} +
             test -z "$(find /tmp/owner-check/app -xdev \( ! -user 0 -o ! -group 0 \) -print -quit)"
             echo "Scheme B selective ownership update OK"
+            test -f /app/adonis/backfill-chapter-metadata.mjs
+            node --check /app/adonis/backfill-chapter-metadata.mjs
           '
