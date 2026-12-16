@@ -99,7 +99,7 @@ ENTRYPOINT [ "/init" ]
 
 # Issue #20/#21: 容器健康探测（仅验证 HTTP 进程存活；OPDS/DB 延迟由 scripts/smanga-health-check.mjs 探测）。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-  CMD-SHELL wget -q -O /dev/null "http://127.0.0.1:$${WEB_PORT:-9797}/api/deploy/status" || exit 1
+  CMD wget -q -O /dev/null "http://127.0.0.1:$${WEB_PORT:-9797}/api/deploy/status" || exit 1
 
 VOLUME [ "/data" ]
 
