@@ -1,0 +1,868 @@
+From f0e556e5c8c6cb4195aae7618541235811a005f8 Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 02:49:17 +0800
+Subject: [PATCH] fix(issue-22): sort chapter lists by numeric chapter number
+
+---
+ app/controllers/chapters_controller.ts        | 116 +++++++++++++-----
+ app/controllers/collects_controller.ts        |  90 ++++++++++----
+ app/controllers/latests_controller.ts         |  31 +++--
+ app/controllers/opds_controller.ts            |  20 ++-
+ app/controllers/p2p/p2p_serve_controller.ts   |  11 +-
+ app/controllers/searches_controller.ts        |  55 ++++++---
+ app/controllers/shares_controller.ts          |  21 ++--
+ app/services/p2p/manifest/manifest_builder.ts |   9 +-
+ app/services/p2p/path_share_resolver.ts       |   7 +-
+ app/utils/chapter_order.ts                    | 106 ++++++++++++++++
+ app/utils/index.ts                            |   9 ++
+ tests/unit/chapter_order.spec.ts              | 110 +++++++++++++++++
+ 12 files changed, 480 insertions(+), 105 deletions(-)
+ create mode 100644 app/utils/chapter_order.ts
+ create mode 100644 tests/unit/chapter_order.spec.ts
+
+diff --git a/app/controllers/chapters_controller.ts b/app/controllers/chapters_controller.ts
+index 8c9a3b9..96d4d24 100644
+--- a/app/controllers/chapters_controller.ts
++++ b/app/controllers/chapters_controller.ts
+@@ -3,7 +3,8 @@ import type { HttpContext } from '@adonisjs/core/http'
+ import prisma from '#start/prisma'
+ import * as fs from 'fs'
+ import * as path from 'path'
+-import { path_compress, chapter_order_params, compare_archive_entry_paths, get_config, s_delete } from '#utils/index'
++import { path_compress, chapter_order_params, chapter_order_number_direction, compare_archive_entry_paths, get_config, s_delete } from '#utils/index'
++import { sort_chapter_rows } from '#utils/chapter_order'
+ import { TaskPriority } from '#type/index'
+ import { addTask } from '#services/queue_service'
+ import { deleteFileRequested } from '#services/physical_delete_service'
+@@ -124,6 +125,7 @@ export default class ChaptersController {
+ 
+   // 不分页
+   private async no_paginate({ mangaId, mediaId, order, userId }: any) {
++    const numberDirection = chapter_order_number_direction(order)
+     const queryParams = {
+       where: {
+         ...(mangaId && { mangaId }),
+@@ -135,10 +137,12 @@ export default class ChaptersController {
+           where: { userId },
+         },
+       },
+-      orderBy: chapter_order_params(order),
++      orderBy: numberDirection ? [{ chapterId: 'asc' as const }] : chapter_order_params(order),
+     }
+ 
+-    const list = await prisma.chapter.findMany(queryParams)
++    let list: any[] = await prisma.chapter.findMany(queryParams)
++    // Issue #22: chapterNumber 是 varchar，数据库会按字典序排序，这里改为数值/natural 顺序。
++    if (numberDirection) list = sort_chapter_rows(list, numberDirection)
+ 
+     list.forEach((chapter: any) => {
+       chapter.latest = chapter.latests?.length ? chapter.latests[0] : null
+@@ -154,36 +158,68 @@ export default class ChaptersController {
+ 
+   // 分页
+   private async paginate({ mangaId, mediaId, page, pageSize, keyWord, order, userId }: any) {
+-    const queryParams = {
+-      ...(page && {
+-        skip: (page - 1) * pageSize,
+-        take: pageSize,
+-      }),
+-      where: {
+-        ...(mangaId && { mangaId }),
+-        ...(mediaId && { mediaId }),
+-        ...(keyWord && { subTitle: { contains: keyWord } }),
+-        ...activeChapter,
++    const where = {
++      ...(mangaId && { mangaId }),
++      ...(mediaId && { mediaId }),
++      ...(keyWord && { subTitle: { contains: keyWord } }),
++      ...activeChapter,
++    }
++    const include = {
++      latests: {
++        where: { userId },
+       },
+-      include: {
+-        latests: {
+-          where: { userId },
+-        },
+-        manga: {
+-          select: {
+-            browseType: true,
+-            removeFirst: true,
+-            direction: true,
+-          },
++      manga: {
++        select: {
++          browseType: true,
++          removeFirst: true,
++          direction: true,
+         },
+       },
+-      orderBy: chapter_order_params(order),
+     }
++    const numberDirection = chapter_order_number_direction(order)
++
++    let rawList: any[]
++    let count: number
++    if (numberDirection && mangaId) {
++      // Issue #22: chapterNumber 是 varchar，数据库分页会按字典序（1,10,100,11）。
++      // 单本漫画章节量有限：先取排序键在应用层按数值/natural 排序并切片，
++      // 再按 chapterId 取回当前页完整行与关联，避免分页错位。
++      const keys = await prisma.chapter.findMany({
++        where,
++        select: { chapterId: true, chapterNumber: true, chapterName: true },
++      })
++      const sortedKeys = sort_chapter_rows(keys, numberDirection)
++      const pageKeys = page
++        ? sortedKeys.slice((page - 1) * pageSize, page * pageSize)
++        : sortedKeys
++      const pageIds = pageKeys.map((item) => item.chapterId)
++      const rows = pageIds.length
++        ? await prisma.chapter.findMany({
++            where: { ...where, chapterId: { in: pageIds } },
++            include,
++          })
++        : []
++      const rowById = new Map<number, any>(rows.map((row: any) => [row.chapterId, row]))
++      rawList = pageIds.map((id) => rowById.get(id)).filter(Boolean)
++      count = sortedKeys.length
++    } else {
++      const queryParams = {
++        ...(page && {
++          skip: (page - 1) * pageSize,
++          take: pageSize,
++        }),
++        where,
++        include,
++        orderBy: chapter_order_params(order),
++      }
+ 
+-    const [rawList, count] = await Promise.all([
+-      prisma.chapter.findMany(queryParams),
+-      prisma.chapter.count({ where: queryParams.where }),
+-    ])
++      const [rows, total] = await Promise.all([
++        prisma.chapter.findMany(queryParams),
++        prisma.chapter.count({ where }),
++      ])
++      rawList = rows
++      count = total
++    }
+ 
+     const list = rawList.map((chapter: any) => {
+       chapter.latest = chapter.latests?.length ? chapter.latests[0] : null
+@@ -232,10 +268,26 @@ export default class ChaptersController {
+         .json({ code: 403, message: '没有权限访问', status: 'no permission' })
+     }
+ 
+-    const chapter = await prisma.chapter.findFirst({
+-      where: { mangaId, ...activeChapter },
+-      orderBy: chapter_order_params(order),
+-    })
++    const numberDirection = chapter_order_number_direction(order)
++    let chapter: any = null
++    if (numberDirection) {
++      // Issue #22: 按数值/natural 顺序找第一章/最后一章，而不是字符串字典序。
++      const keys = await prisma.chapter.findMany({
++        where: { mangaId, ...activeChapter },
++        select: { chapterId: true, chapterNumber: true, chapterName: true },
++      })
++      const firstKey = sort_chapter_rows(keys, numberDirection)[0]
++      chapter = firstKey
++        ? await prisma.chapter.findFirst({
++            where: { mangaId, chapterId: firstKey.chapterId, ...activeChapter },
++          })
++        : null
++    } else {
++      chapter = await prisma.chapter.findFirst({
++        where: { mangaId, ...activeChapter },
++        orderBy: chapter_order_params(order),
++      })
++    }
+ 
+     return response.json({ code: 200, message: '', data: await resolveLibraryFileRecord(chapter) })
+   }
+diff --git a/app/controllers/collects_controller.ts b/app/controllers/collects_controller.ts
+index f5fd23b..cd061d2 100644
+--- a/app/controllers/collects_controller.ts
++++ b/app/controllers/collects_controller.ts
+@@ -2,7 +2,8 @@ import { activeManga, activeChapter } from '#services/library_visibility'
+ import type { HttpContext } from '@adonisjs/core/http'
+ import prisma from '#start/prisma'
+ import type { Prisma, PrismaClient } from '@prisma/client'
+-import { order_params } from '#utils/index'
++import { order_params, chapter_order_number_direction } from '#utils/index'
++import { compare_chapter_order } from '#utils/chapter_order'
+ import { resolveLibraryFiles } from '#services/library_file_response'
+ import { cached_count, clear_count_cache } from '#services/count_cache_service'
+ import {
+@@ -130,32 +131,71 @@ export default class CollectsController {
+ 
+     const where = { userId, collectType: 'chapter', chapter: activeChapter }
+     const pagination = page && pageSize ? { skip: (page - 1) * pageSize, take: pageSize } : undefined
++    const numberDirection = chapter_order_number_direction(order)
+     const [list, total] = await Promise.all([
+-      this.db.collect.findMany({
+-        where,
+-        ...pagination,
+-        orderBy: collectionOrder(order, 'chapter'),
+-        include: {
+-          chapter: {
+-            select: {
+-              chapterId: true,
+-              chapterName: true,
+-              chapterCover: true,
+-              pathId: true,
+-              updateTime: true,
++      numberDirection
++        ? this.db.collect
++            .findMany({
++              where,
++              orderBy: [{ collectId: 'asc' }],
++              include: {
++                chapter: {
++                  select: {
++                    chapterId: true,
++                    chapterNumber: true,
++                    chapterName: true,
++                    chapterCover: true,
++                    pathId: true,
++                    updateTime: true,
++                  },
++                },
++                manga: {
++                  select: {
++                    mediaId: true,
++                    mangaId: true,
++                    browseType: true,
++                    removeFirst: true,
++                    describe: true,
++                  },
++                },
++              },
++            })
++            .then((rows) => {
++              // Issue #22: chapterNumber 是 varchar，按数值/natural 顺序排序后再分页。
++              const sorted = rows
++                .slice()
++                .sort((a, b) =>
++                  compare_chapter_order(a.chapter ?? {}, b.chapter ?? {}, numberDirection)
++                )
++              return pagination
++                ? sorted.slice(pagination.skip, pagination.skip + pagination.take)
++                : sorted
++            })
++        : this.db.collect.findMany({
++            where,
++            ...pagination,
++            orderBy: collectionOrder(order, 'chapter'),
++            include: {
++              chapter: {
++                select: {
++                  chapterId: true,
++                  chapterName: true,
++                  chapterCover: true,
++                  pathId: true,
++                  updateTime: true,
++                },
++              },
++              manga: {
++                select: {
++                  mediaId: true,
++                  mangaId: true,
++                  browseType: true,
++                  removeFirst: true,
++                  describe: true,
++                },
++              },
+             },
+-          },
+-          manga: {
+-            select: {
+-              mediaId: true,
+-              mangaId: true,
+-              browseType: true,
+-              removeFirst: true,
+-              describe: true,
+-            },
+-          },
+-        },
+-      }),
++          }),
+       pagination
+         ? cached_count(`api:collect:count:chapter:${userId}`, () => this.db.collect.count({ where }), {
+             scope: this.db,
+diff --git a/app/controllers/latests_controller.ts b/app/controllers/latests_controller.ts
+index 0f592ec..74eae29 100644
+--- a/app/controllers/latests_controller.ts
++++ b/app/controllers/latests_controller.ts
+@@ -3,6 +3,7 @@ import type { HttpContext } from '@adonisjs/core/http'
+ import prisma from '#start/prisma'
+ import { resolveLibraryFileRecord, resolveLibraryFiles } from '#services/library_file_response'
+ import { get_config } from '#utils/index'
++import { sort_chapter_rows } from '#utils/chapter_order'
+ import {
+   listLatestValidator,
+   mangaIdParamValidator,
+@@ -193,15 +194,17 @@ export default class LatestsController {
+     let targetFinish = latest.finish
+ 
+     if (latest.finish) {
+-      const chapters = await prisma.chapter.findMany({
+-        where: { mangaId, ...activeChapter },
+-        orderBy: [{ chapterNumber: 'asc' }, { chapterId: 'asc' }],
+-        select: {
+-          chapterId: true,
+-          chapterNumber: true,
+-          chapterName: true,
+-        },
+-      })
++      // Issue #22: chapterNumber 是 varchar，按数值/natural 顺序在应用层排序。
++      const chapters = sort_chapter_rows(
++        await prisma.chapter.findMany({
++          where: { mangaId, ...activeChapter },
++          select: {
++            chapterId: true,
++            chapterNumber: true,
++            chapterName: true,
++          },
++        })
++      )
+ 
+       // 已读完的章节集合（latest.finish 标记），用于跳过已读完的章节。
+       const finishedLatests = await prisma.latest.findMany({
+@@ -337,10 +340,12 @@ export default class LatestsController {
+       },
+     })
+ 
+-    const chapters = await prisma.chapter.findMany({
+-      where: { mangaId, ...activeChapter },
+-      orderBy: [{ chapterNumber: 'asc' }, { chapterId: 'asc' }],
+-    })
++    // Issue #22: chapterNumber 是 varchar，按数值/natural 顺序在应用层排序。
++    const chapters = sort_chapter_rows(
++      await prisma.chapter.findMany({
++        where: { mangaId, ...activeChapter },
++      })
++    )
+     const latestChapterIndex = chapters.findIndex(
+       (chapter) => chapter.chapterId === latest?.chapterId
+     )
+diff --git a/app/controllers/opds_controller.ts b/app/controllers/opds_controller.ts
+index 66c2d33..5e66b5a 100644
+--- a/app/controllers/opds_controller.ts
++++ b/app/controllers/opds_controller.ts
+@@ -43,6 +43,7 @@ import { resolveLibraryFileRecord } from '#services/library_file_response'
+ import { getPseThumbnail } from '#services/pse_cache_service'
+ import { cached_count } from '#services/count_cache_service'
+ import { create_streaming_zip_stream, prepare_streaming_zip_entries } from '#utils/streaming_zip'
++import { sort_chapter_rows } from '#utils/chapter_order'
+ import { if_none_match_matches, strong_etag } from '#utils/http_etag'
+ import {
+   authorizeImageFile,
+@@ -764,15 +765,26 @@ export default class OpdsController {
+     const skip = (page - 1) * ps
+ 
+     const where = { mangaId, ...activeChapter }
+-    const [list, count] = await Promise.all([
++    const [allChapters, count] = await Promise.all([
+       prisma.chapter.findMany({
+         where,
+-        skip,
+-        take: ps,
+-        orderBy: [{ chapterNumber: 'asc' }, { chapterName: 'asc' }, { chapterId: 'asc' }],
++        select: {
++          chapterId: true,
++          chapterNumber: true,
++          chapterName: true,
++          chapterType: true,
++          picNum: true,
++          chapterCover: true,
++          updateTime: true,
++          createTime: true,
++          subTitle: true,
++        },
+       }),
+       prisma.chapter.count({ where }),
+     ])
++    // Issue #22: chapterNumber 在库中是 varchar，直接 ORDER BY 会得到 1,10,100,11 的字典序。
++    // 单本漫画章节数有限，取排序所需字段后在应用层按数值/natural 顺序排序再分页。
++    const list = sort_chapter_rows(allChapters).slice(skip, skip + ps)
+ 
+     const entries: OpdsEntry[] = list.map((c: any) => {
+       const downloadType = download_mime_for_chapter(c)
+diff --git a/app/controllers/p2p/p2p_serve_controller.ts b/app/controllers/p2p/p2p_serve_controller.ts
+index 5965c91..7302377 100644
+--- a/app/controllers/p2p/p2p_serve_controller.ts
++++ b/app/controllers/p2p/p2p_serve_controller.ts
+@@ -16,6 +16,7 @@ import fs from 'fs'
+ import path from 'path'
+ import { image_files, is_img } from '#utils/index'
+ import { log_p2p_error } from '#utils/p2p_log'
++import { sort_chapter_rows } from '#utils/chapter_order'
+ import { LibraryPathContext, libraryPathContextForPathId } from '#services/library_path_service'
+ import {
+   resolvePathChapterByRemoteId,
+@@ -356,10 +357,12 @@ export default class P2PServeController {
+           .json({ code: 404, message: `manga not found (mangaId=${mangaId})`, status: 'not found' })
+       }
+ 
+-      const chapters = await prisma.chapter.findMany({
+-        where: { mangaId, ...activeChapter },
+-        orderBy: [{ chapterNumber: 'asc' }, { chapterId: 'asc' }],
+-      })
++      // Issue #22: chapterNumber 是 varchar，按数值/natural 顺序在应用层排序。
++      const chapters = sort_chapter_rows(
++        await prisma.chapter.findMany({
++          where: { mangaId, ...activeChapter },
++        })
++      )
+       const libraryPath = await libraryPathContextForPathId(manga.pathId)
+       for (const chapter of chapters) {
+         chapter.chapterPath = libraryPath.resolve(chapter.chapterPath)
+diff --git a/app/controllers/searches_controller.ts b/app/controllers/searches_controller.ts
+index 5565555..8a9729f 100644
+--- a/app/controllers/searches_controller.ts
++++ b/app/controllers/searches_controller.ts
+@@ -2,7 +2,8 @@ import { activeManga, activeChapter } from '#services/library_visibility'
+ import type { HttpContext } from '@adonisjs/core/http'
+ import prisma from '#start/prisma'
+ import { resolveLibraryFiles } from '#services/library_file_response'
+-import { chapter_order_params, order_params } from '../utils/index.js'
++import { chapter_order_params, chapter_order_number_direction, order_params } from '../utils/index.js'
++import { sort_chapter_rows } from '#utils/chapter_order'
+ import { searchMangaValidator, searchChapterValidator } from '#validators/search'
+ 
+ export default class SearchesController {
+@@ -93,23 +94,47 @@ export default class SearchesController {
+         select: { mediaId: true },
+       })) || []
+ 
+-    const quertParams = {
+-      where: {
+-        ...activeChapter,
+-        subTitle: {
+-          contains: searchText,
+-        },
+-        ...(!isAdmin && { mediaId: { in: mediaPermissons.map((item) => item.mediaId) } }),
++    const where = {
++      ...activeChapter,
++      subTitle: {
++        contains: searchText,
+       },
+-      skip: (page - 1) * pageSize,
+-      take: pageSize,
+-      orderBy: chapter_order_params(order),
++      ...(!isAdmin && { mediaId: { in: mediaPermissons.map((item) => item.mediaId) } }),
+     }
++    const numberDirection = chapter_order_number_direction(order)
+ 
+-    const [list, count] = await Promise.all([
+-      prisma.chapter.findMany(quertParams),
+-      prisma.chapter.count({ where: quertParams.where }),
+-    ])
++    let list: any[]
++    let count: number
++    if (numberDirection && searchText) {
++      // Issue #22: chapterNumber 是 varchar，搜索命中集按数值/natural 章节号排序后再分页。
++      const keys = await prisma.chapter.findMany({
++        where,
++        select: { chapterId: true, chapterNumber: true, chapterName: true },
++      })
++      const sortedKeys = sort_chapter_rows(keys, numberDirection)
++      const pageKeys = sortedKeys.slice((page - 1) * pageSize, page * pageSize)
++      const pageIds = pageKeys.map((item) => item.chapterId)
++      const rows = pageIds.length
++        ? await prisma.chapter.findMany({ where: { ...where, chapterId: { in: pageIds } } })
++        : []
++      const rowById = new Map<number, any>(rows.map((row: any) => [row.chapterId, row]))
++      list = pageIds.map((id) => rowById.get(id)).filter(Boolean)
++      count = sortedKeys.length
++    } else {
++      const quertParams = {
++        where,
++        skip: (page - 1) * pageSize,
++        take: pageSize,
++        orderBy: chapter_order_params(order),
++      }
++
++      const [rows, total] = await Promise.all([
++        prisma.chapter.findMany(quertParams),
++        prisma.chapter.count({ where }),
++      ])
++      list = rows
++      count = total
++    }
+ 
+     // 批量查询 latest
+     const chapterIds = list.map((c: any) => c.chapterId).filter(Boolean)
+diff --git a/app/controllers/shares_controller.ts b/app/controllers/shares_controller.ts
+index 29cebee..2f0e5cf 100644
+--- a/app/controllers/shares_controller.ts
++++ b/app/controllers/shares_controller.ts
+@@ -5,6 +5,7 @@ import { v4 as uuidv4 } from 'uuid'
+ import * as fs from 'fs'
+ import * as path from 'path'
+ import { image_files } from '#utils/index'
++import { sort_chapter_rows } from '#utils/chapter_order'
+ import { LibraryPathContext, libraryPathContextForPathId } from '#services/library_path_service'
+ import { resolveLibraryFileRecord, resolveLibraryFiles } from '#services/library_file_response'
+ import {
+@@ -249,10 +250,12 @@ export default class SharesController {
+ 
+       const sourceWebsite = mangaFound.media.sourceWebsite
+       const libraryPath = await libraryPathContextForPathId(mangaFound.pathId)
+-      const chapters = await prisma.chapter.findMany({
+-        where: { mangaId, ...activeChapter },
+-        orderBy: [{ chapterNumber: 'asc' }, { chapterId: 'asc' }],
+-      })
++      // Issue #22: chapterNumber 是 varchar，按数值/natural 顺序在应用层排序。
++      const chapters = sort_chapter_rows(
++        await prisma.chapter.findMany({
++          where: { mangaId, ...activeChapter },
++        })
++      )
+       this.addDetectedCovers(chapters, sourceWebsite, libraryPath)
+ 
+       const safeList = sanitizeSharePayload(await resolveLibraryFiles(chapters))
+@@ -376,10 +379,12 @@ export default class SharesController {
+ 
+     const sourceWebsite = manga.media.sourceWebsite
+     const libraryPath = await libraryPathContextForPathId(manga.pathId)
+-    const chapters = await prisma.chapter.findMany({
+-      where: { mangaId, ...activeChapter },
+-      orderBy: [{ chapterNumber: 'asc' }, { chapterId: 'asc' }],
+-    })
++    // Issue #22: chapterNumber 是 varchar，按数值/natural 顺序在应用层排序。
++    const chapters = sort_chapter_rows(
++      await prisma.chapter.findMany({
++        where: { mangaId, ...activeChapter },
++      })
++    )
+     this.addDetectedCovers(chapters, sourceWebsite, libraryPath)
+ 
+     const safeList = sanitizeSharePayload(await resolveLibraryFiles(chapters))
+diff --git a/app/services/p2p/manifest/manifest_builder.ts b/app/services/p2p/manifest/manifest_builder.ts
+index 3db586e..f31a516 100644
+--- a/app/services/p2p/manifest/manifest_builder.ts
++++ b/app/services/p2p/manifest/manifest_builder.ts
+@@ -14,6 +14,7 @@ import prisma from '#start/prisma'
+ import p2pIdentityService from '#services/p2p/p2p_identity_service'
+ import { LibraryPathContext, type PathWithStorageRoot } from '#services/library_path_service'
+ import { resolvePathShareMangas, type ShareLike } from '../path_share_resolver.js'
++import { compare_chapter_order } from '#utils/chapter_order'
+ import {
+   PAYLOAD_MAX_BYTES,
+   type ManifestPayload,
+@@ -112,13 +113,13 @@ async function buildDbBackedManifestMangas(
+   }>
+ ): Promise<ManifestManga[]> {
+   const mangaIds = mangaList.map((m) => m.mangaId)
+-  const chapters = mangaIds.length
++  const chapterRows = mangaIds.length
+     ? await prisma.chapter.findMany({
+         where: { mangaId: { in: mangaIds }, ...activeChapter },
+-        orderBy: [{ mangaId: 'asc' }, { chapterNumber: 'asc' }, { chapterId: 'asc' }],
+         select: {
+           chapterId: true,
+           mangaId: true,
++          chapterNumber: true,
+           chapterName: true,
+           chapterType: true,
+           chapterPath: true,
+@@ -126,6 +127,10 @@ async function buildDbBackedManifestMangas(
+         },
+       })
+     : []
++  // Issue #22: chapterNumber 是 varchar，按 mangaId + 数值/natural 章节号排序。
++  const chapters = chapterRows
++    .slice()
++    .sort((a, b) => a.mangaId - b.mangaId || compare_chapter_order(a, b))
+ 
+   const chaptersByManga = new Map<number, typeof chapters>()
+   for (const chapter of chapters) {
+diff --git a/app/services/p2p/path_share_resolver.ts b/app/services/p2p/path_share_resolver.ts
+index a6fbd99..b78cd52 100644
+--- a/app/services/p2p/path_share_resolver.ts
++++ b/app/services/p2p/path_share_resolver.ts
+@@ -4,6 +4,7 @@ import crypto from 'node:crypto'
+ import prisma from '#start/prisma'
+ import { activeChapter, activeManga, archivedLibraryRoots, isArchivedLibraryFile } from '#services/library_visibility'
+ import { archiveTypeFromPath } from '#utils/archive_types'
++import { sort_chapter_rows } from '#utils/chapter_order'
+ 
+ export type ShareLike = {
+   p2pLocalShareId: number
+@@ -141,17 +142,19 @@ function estimateImageDirSize(dir: string) {
+ }
+ 
+ async function resolveChaptersFromDb(mangaId: number) {
+-  const rows = await prisma.chapter.findMany({
++  const rawRows = await prisma.chapter.findMany({
+     where: { mangaId, ...activeChapter },
+-    orderBy: [{ chapterNumber: 'asc' }, { chapterName: 'asc' }, { chapterId: 'asc' }],
+     select: {
+       chapterId: true,
++      chapterNumber: true,
+       chapterName: true,
+       chapterType: true,
+       chapterPath: true,
+       picNum: true,
+     },
+   })
++  // Issue #22: chapterNumber 是 varchar，按数值/natural 顺序在应用层排序。
++  const rows = sort_chapter_rows(rawRows)
+ 
+   return rows.map((row: (typeof rows)[number]) => ({
+     remoteChapterId: row.chapterId,
+diff --git a/app/utils/chapter_order.ts b/app/utils/chapter_order.ts
+new file mode 100644
+index 0000000..be10351
+--- /dev/null
++++ b/app/utils/chapter_order.ts
+@@ -0,0 +1,106 @@
++/**
++ * 章节排序工具（Issue #22）。
++ *
++ * chapter.chapterNumber 在数据库中是 varchar（VARCHAR(191)），
++ * 直接 ORDER BY 会按字符串字典序排成 1, 10, 100, 101, 11...。
++ * 这里提供“数值优先 + 自然后缀”的比较器，供无法在 SQL 层按数值排序的查询
++ * 在应用层排序；MySQL / PostgreSQL / SQLite 行为一致。
++ */
++
++export type ChapterSortDirection = 'asc' | 'desc'
++
++export type ChapterSortRow = {
++  chapterId?: number | null
++  chapterNumber?: string | null
++  chapterName?: string | null
++}
++
++const naturalTextCollator = new Intl.Collator('zh-CN', {
++  numeric: true,
++  sensitivity: 'base',
++})
++
++const LEADING_NUMBER_RE = /^\s*(\d+(?:\.\d+)?)/
++
++type ChapterNumberKey = {
++  text: string
++  numeric: number | null
++}
++
++/**
++ * 将 chapterNumber 解析为排序键：
++ * - `00042.5` → 数字 42.5
++ * - `00042-001` → 数字 42（后缀交给自然比较）
++ * - `番外` / 空字符串 → 无数字键，排在有数字章节之后
++ */
++export function parse_chapter_number_key(value: string | null | undefined): ChapterNumberKey {
++  const text = String(value ?? '').normalize('NFKC').trim()
++  if (!text) return { text: '', numeric: null }
++  const match = text.match(LEADING_NUMBER_RE)
++  const numeric = match ? Number(match[1]) : null
++  return { text, numeric: Number.isFinite(numeric as number) ? numeric : null }
++}
++
++function compare_text_natural(a: string, b: string) {
++  if (a === b) return 0
++  const result = naturalTextCollator.compare(a, b)
++  return result !== 0 ? result : a < b ? -1 : 1
++}
++
++/**
++ * 只比较 chapterNumber。空值/无数字值始终排在最后（升序/降序都一样），
++ * 这样 OPDS 阅读器不会把没有编号的章节混进正篇最前面。
++ */
++export function compare_chapter_number(
++  aValue: string | null | undefined,
++  bValue: string | null | undefined,
++  direction: ChapterSortDirection = 'asc'
++): number {
++  const a = parse_chapter_number_key(aValue)
++  const b = parse_chapter_number_key(bValue)
++  const factor = direction === 'desc' ? -1 : 1
++
++  if (!a.text && !b.text) return 0
++  if (!a.text) return 1
++  if (!b.text) return -1
++
++  if (a.numeric !== null && b.numeric !== null) {
++    if (a.numeric !== b.numeric) return (a.numeric - b.numeric) * factor
++    return compare_text_natural(a.text, b.text) * factor
++  }
++  if (a.numeric !== null) return -1
++  if (b.numeric !== null) return 1
++  return compare_text_natural(a.text, b.text) * factor
++}
++
++/**
++ * 完整章节顺序：chapterNumber 数值 → chapterName 自然序 → chapterId。
++ * 与旧 SQL `ORDER BY chapterNumber, chapterName, chapterId` 的字段优先级一致，
++ * 只是 chapterNumber 由字符串字典序改为数值序。
++ */
++export function compare_chapter_order(
++  a: ChapterSortRow,
++  b: ChapterSortRow,
++  direction: ChapterSortDirection = 'asc'
++): number {
++  const factor = direction === 'desc' ? -1 : 1
++
++  const byNumber = compare_chapter_number(a.chapterNumber, b.chapterNumber, direction)
++  if (byNumber !== 0) return byNumber
++
++  const nameA = String(a.chapterName ?? '').normalize('NFKC').trim()
++  const nameB = String(b.chapterName ?? '').normalize('NFKC').trim()
++  const byName = compare_text_natural(nameA, nameB) * factor
++  if (byName !== 0) return byName
++
++  const idA = Number(a.chapterId ?? 0)
++  const idB = Number(b.chapterId ?? 0)
++  return (idA - idB) * factor
++}
++
++export function sort_chapter_rows<T extends ChapterSortRow>(
++  rows: readonly T[],
++  direction: ChapterSortDirection = 'asc'
++): T[] {
++  return rows.slice().sort((a, b) => compare_chapter_order(a, b, direction))
++}
+diff --git a/app/utils/index.ts b/app/utils/index.ts
+index 8488026..ab85fc8 100644
+--- a/app/utils/index.ts
++++ b/app/utils/index.ts
+@@ -266,6 +266,15 @@ export function chapter_order_params(order: string = 'asc'): Record<string, 'asc
+   return [primary, { chapterId: 'asc' }]
+ }
+ 
++/**
++ * 判断 order 是否要求按 chapterNumber 排序，并返回方向（Issue #22）。
++ * 返回 null 表示排序字段不是 chapterNumber，应继续走数据库 orderBy。
++ */
++export function chapter_order_number_direction(order: string = 'asc'): 'asc' | 'desc' | null {
++  const primary = order_params(order, 'chapter') as Record<string, 'asc' | 'desc'>
++  return primary.chapterNumber ?? null
++}
++
+ export function order_params(order: string = 'asc', model: string = 'chapter'): object {
+   const sort = /desc/i.test(order) ? 'desc' : 'asc'
+ 
+diff --git a/tests/unit/chapter_order.spec.ts b/tests/unit/chapter_order.spec.ts
+new file mode 100644
+index 0000000..a6920c1
+--- /dev/null
++++ b/tests/unit/chapter_order.spec.ts
+@@ -0,0 +1,110 @@
++import { test } from '@japa/runner'
++import {
++  compare_chapter_number,
++  compare_chapter_order,
++  parse_chapter_number_key,
++  sort_chapter_rows,
++} from '#utils/chapter_order'
++
++function numbersOf(values: Array<string | null | undefined>, direction: 'asc' | 'desc' = 'asc') {
++  return values
++    .slice()
++    .sort((a, b) => compare_chapter_number(a, b, direction))
++    .map((value) => (value === null ? null : value === undefined ? undefined : value))
++}
++
++test.group('chapter natural order (Issue #22)', () => {
++  test('sorts unpadded numeric chapter numbers by value, not lexicographically', ({ assert }) => {
++    const input = ['1', '10', '100', '101', '102', '109', '11', '110', '111', '112', '2']
++    assert.deepEqual(numbersOf(input), [
++      '1',
++      '2',
++      '10',
++      '11',
++      '100',
++      '101',
++      '102',
++      '109',
++      '110',
++      '111',
++      '112',
++    ])
++  })
++
++  test('keeps zero-padded chapter numbers in numeric order', ({ assert }) => {
++    assert.deepEqual(numbersOf(['00100', '00010', '00002', '00001']), [
++      '00001',
++      '00002',
++      '00010',
++      '00100',
++    ])
++  })
++
++  test('handles decimal chapters numerically', ({ assert }) => {
++    assert.deepEqual(numbersOf(['00042.5', '00043', '00042', '00042.10']), [
++      '00042',
++      '00042.10',
++      '00042.5',
++      '00043',
++    ])
++  })
++
++  test('handles multi-part chapter numbers with numeric suffixes', ({ assert }) => {
++    assert.deepEqual(numbersOf(['00042-002', '00042-001', '00042', '00041-010', '00041-2']), [
++      '00041-2',
++      '00041-010',
++      '00042',
++      '00042-001',
++      '00042-002',
++    ])
++  })
++
++  test('puts empty / non-numeric chapter numbers after numbered chapters in both directions', ({
++    assert,
++  }) => {
++    assert.deepEqual(numbersOf(['', null, '番外', '00002', '00010']), [
++      '00002',
++      '00010',
++      '番外',
++      '',
++      null,
++    ])
++    assert.deepEqual(numbersOf(['', null, '番外', '00002', '00010'], 'desc'), [
++      '00010',
++      '00002',
++      '番外',
++      '',
++      null,
++    ])
++  })
++
++  test('sorts descending numerically while keeping numbered chapters first', ({ assert }) => {
++    assert.deepEqual(numbersOf(['1', '10', '2', '100'], 'desc'), ['100', '10', '2', '1'])
++  })
++
++  test('falls back to natural chapterName and chapterId on equal chapter numbers', ({ assert }) => {
++    const rows = [
++      { chapterId: 5, chapterNumber: '00012', chapterName: '第012话 下' },
++      { chapterId: 3, chapterNumber: '00012', chapterName: '第012话 上' },
++      { chapterId: 4, chapterNumber: '00012', chapterName: '第012话 上' },
++      { chapterId: 2, chapterNumber: '00002', chapterName: '第002话' },
++    ]
++    assert.deepEqual(
++      sort_chapter_rows(rows).map((row) => row.chapterId),
++      [2, 3, 4, 5]
++    )
++    assert.equal(
++      compare_chapter_order(rows[0], rows[1], 'asc') > 0,
++      true,
++      'same number: chapterName decides order'
++    )
++    assert.equal(compare_chapter_order(rows[1], rows[2], 'asc') < 0, true, 'chapterId tie-break')
++    assert.equal(compare_chapter_number('00012', '12', 'asc') < 0, true, 'same value, text tie-break')
++  })
++
++  test('parses number keys with full-width digits and leading spaces', ({ assert }) => {
++    assert.deepEqual(parse_chapter_number_key(' １２．５ '), { text: '12.5', numeric: 12.5 })
++    assert.deepEqual(parse_chapter_number_key('00042-001'), { text: '00042-001', numeric: 42 })
++    assert.deepEqual(parse_chapter_number_key(''), { text: '', numeric: null })
++  })
++})
+-- 
+2.50.1 (Apple Git-155)
+

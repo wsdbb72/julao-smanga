@@ -11,7 +11,7 @@ Smanga 是一个自托管的漫画媒体库与阅读器，受 Emby 和 Plex 启�
 本仓库是 `wsdbb72/julao-smanga`，基于上游 [lkw199711/smanga](https://github.com/lkw199711/smanga) 的 Docker 部署 fork，主仓遵循 GNU GPL v2 许可证。
 
 - `smanga-adonis` 是独立后端仓库，上游 `package.json` 为 `UNLICENSED` 且没有 LICENSE 文件。
-- 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0023`，修复 P0-1、P0-4、P0-2、P0-3、P1-8、P1-10、OPDS `image`/PDF 章节 MIME、`.cbr` 映射、ZIP/EPUB/RAR/7z/img/image `picNum` 回填、RAR/7z 解压、章节排序、章节号解析、卷号解析、扫描 `chapterNumber` 补写、OPDS ETag/304、数据库 URL 编码，并加入流式 CBZ 下载、列表计数短缓存、OPDS 标签搜索、启动分段计时、PSE 缩图/静态资源缓存、首请求预热与坏链接容错等改进。任意补丁校验或应用失败都会中止构建。
+- 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0024`，修复 P0-1、P0-4、P0-2、P0-3、P1-8、P1-10、OPDS `image`/PDF 章节 MIME、`.cbr` 映射、ZIP/EPUB/RAR/7z/img/image `picNum` 回填、RAR/7z 解压、章节数值/自然排序（Issue #22）、章节号解析、卷号解析、扫描 `chapterNumber` 补写、OPDS ETag/304、数据库 URL 编码，并加入流式 CBZ 下载、列表计数短缓存、OPDS 标签搜索、启动分段计时、PSE 缩图/静态资源缓存、首请求预热与坏链接容错等改进。任意补丁校验或应用失败都会中止构建。
 - 默认 `SMANGA_DB_CLIENT=mysql`，构建时生成 MySQL 版 Prisma Client；可用 `SMANGA_DB_CLIENT=sqlite` 或 `pgsql` 覆盖。`init-config` 启动时还会校验配置的数据库 provider，只有与镜像内不一致时才重新生成。
 - `init-config` 只在属主确实不同的时候递归 `chown`；`PUID=0/PGID=0` 或属主已经匹配时不会遍历写入 `/app` 和 `/data`，避免 overlayfs/RAID 上卡启动。
 - 没有本机 Node/npm 时，`scripts/build-docker-fork.sh` 会自动使用 `node:22-alpine3.22` 容器执行 `npm ci && npm run build-docker`。
