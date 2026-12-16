@@ -1,0 +1,171 @@
+From 8b491b8622f98f032eda9ef84dc357e4b95d8779 Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 02:12:36 +0800
+Subject: [PATCH] feat(issue-17): add startup timing stages
+
+---
+ app/utils/startup_timing.ts | 46 +++++++++++++++++++++++++++++++++++++
+ bin/server.ts               | 33 ++++++++++++++++++++++----
+ start/kernel.ts             |  5 ++++
+ start/routes.ts             |  5 ++++
+ 4 files changed, 85 insertions(+), 4 deletions(-)
+ create mode 100644 app/utils/startup_timing.ts
+
+diff --git a/app/utils/startup_timing.ts b/app/utils/startup_timing.ts
+new file mode 100644
+index 0000000..c310b60
+--- /dev/null
++++ b/app/utils/startup_timing.ts
+@@ -0,0 +1,46 @@
++/**
++ * 冷启动分段计时（Issue #17）。
++ *
++ * 进程入口调用 mark_startup_entry() 后，各启动阶段调用 mark_startup_stage()，
++ * 每段输出一行：
++ *   [startup] stage=<name> delta=<ms>ms total=<ms>ms
++ * delta 为距上一段的耗时，total 为距进程入口的耗时，便于回归对比。
++ *
++ * 同时记录原始 entryAt，供需要在其它模块打印总耗时的场景使用。
++ */
++type StartupTimingState = {
++  entryAt: number
++  lastAt: number
++}
++
++const globalKey = '__smangaStartupTiming'
++const state = globalThis as any
++
++if (!state[globalKey]) {
++  const now = Date.now()
++  state[globalKey] = { entryAt: now, lastAt: now } satisfies StartupTimingState
++}
++
++function timing(): StartupTimingState {
++  return state[globalKey] as StartupTimingState
++}
++
++export function mark_startup_entry(entryAt: number = Date.now()) {
++  const t = timing()
++  t.entryAt = entryAt
++  t.lastAt = entryAt
++}
++
++export function mark_startup_stage(name: string) {
++  const now = Date.now()
++  const t = timing()
++  const delta = now - t.lastAt
++  const total = now - t.entryAt
++  t.lastAt = now
++  console.log(`[startup] stage=${name} delta=${delta}ms total=${total}ms`)
++  return { delta, total }
++}
++
++export function startup_elapsed_ms() {
++  return Date.now() - timing().entryAt
++}
+diff --git a/bin/server.ts b/bin/server.ts
+index cc09ce2..043e4c9 100644
+--- a/bin/server.ts
++++ b/bin/server.ts
+@@ -9,11 +9,21 @@
+ |
+ */
+ 
+-import 'reflect-metadata'
+-import { Ignitor, prettyPrintError } from '@adonisjs/core'
+ import { mark_http_ready } from '../app/utils/request_timing.js'
++import { mark_startup_entry, mark_startup_stage } from '../app/utils/startup_timing.js'
+ 
+-const processStartedAt = Date.now()
++// 在动态加载重型依赖前记录入口时间；process.uptime() 反映 Node 自身启动耗时。
++const entryAt = Date.now()
++const nodeBootMs = Math.round(process.uptime() * 1000)
++mark_startup_entry(entryAt)
++console.log(`[startup] process entry (node boot ~${nodeBootMs}ms)`)
++
++// 动态导入 reflect-metadata / @adonisjs/core，把它们自身的 ESM 加载耗时单独标段，
++// 避免被静态 import 吞掉而不计入任何启动时间。
++await import('reflect-metadata')
++mark_startup_stage('reflect-metadata imported')
++const { Ignitor, prettyPrintError } = await import('@adonisjs/core')
++mark_startup_stage('adonis-core imported')
+ 
+ /**
+  * URL to the application root. AdonisJS need it to resolve
+@@ -34,8 +44,22 @@ const IMPORTER = (filePath: string) => {
+ 
+ new Ignitor(APP_ROOT, { importer: IMPORTER })
+   .tap((app) => {
++    app.initiating(() => {
++      mark_startup_stage('adonis initiating (container created)')
++    })
+     app.booting(async () => {
++      mark_startup_stage('adonis booting (app.init done)')
+       await import('#start/env')
++      mark_startup_stage('start/env imported')
++    })
++    app.booted(() => {
++      mark_startup_stage('adonis booted (providers booted)')
++    })
++    app.starting(() => {
++      mark_startup_stage('adonis starting (providers started)')
++    })
++    app.ready(() => {
++      mark_startup_stage('adonis ready (preloads + http callback done)')
+     })
+     app.listen('SIGTERM', () => app.terminate())
+     app.listenIf(app.managedByPm2, 'SIGINT', () => app.terminate())
+@@ -44,8 +68,9 @@ new Ignitor(APP_ROOT, { importer: IMPORTER })
+   .start()
+   .then(() => {
+     mark_http_ready()
++    mark_startup_stage('HTTP listening')
+     console.log(
+-      `[startup] HTTP ready in ${Date.now() - processStartedAt}ms (pid=${process.pid}, uptime=${process.uptime().toFixed(2)}s)`
++      `[startup] HTTP ready in ${Date.now() - entryAt}ms (pid=${process.pid}, uptime=${process.uptime().toFixed(2)}s)`
+     )
+   })
+   .catch((error) => {
+diff --git a/start/kernel.ts b/start/kernel.ts
+index 60b2dfd..0aaa1b1 100644
+--- a/start/kernel.ts
++++ b/start/kernel.ts
+@@ -21,6 +21,9 @@ import database_check from '../app/services/database_check_service.js'
+ import init, { init_dirs_only } from './init.js'
+ import { get_os, get_config } from '#utils/index'
+ import prisma from './prisma.js'
++import { mark_startup_stage } from '#utils/startup_timing'
++
++mark_startup_stage('kernel preload started')
+ 
+ /**
+  * The error handler is used to convert an exception
+@@ -116,3 +119,5 @@ if (process.env.NODE_ENV === 'test') {
+     `[startup] preloaded HTTP path in ${Date.now() - preloadStartedAt}ms (auth warmup ${authWarmupMs}ms)`
+   )
+ }
++
++mark_startup_stage('kernel preloads complete')
+diff --git a/start/routes.ts b/start/routes.ts
+index 593b9ca..52401c0 100644
+--- a/start/routes.ts
++++ b/start/routes.ts
+@@ -11,6 +11,9 @@ import { createReadStream } from 'node:fs'
+ import router from '@adonisjs/core/services/router'
+ import { frontendEnabled, frontendIndexPath, resolveFrontendFile, staticAssetCacheControl } from '#utils/frontend_assets'
+ import '#start/api_docs'
++import { mark_startup_stage } from '#utils/startup_timing'
++
++mark_startup_stage('routes module body started')
+ 
+ const MIME_TYPES: Record<string, string> = {
+   html: 'text/html',
+@@ -513,3 +516,5 @@ router.get('*', async ({ request, response }) => {
+   response.header('Cache-Control', 'no-store')
+   return response.stream(createReadStream(frontendIndexPath()))
+ })
++
++mark_startup_stage('routes registered')
+-- 
+2.50.1 (Apple Git-155)
+

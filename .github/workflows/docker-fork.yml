@@ -107,8 +107,16 @@ jobs:
         run: |
           set -euo pipefail
           bash -n scripts/build-docker-fork.sh
+          bash -n scripts/upgrade-docker-fork.sh
           bash -n docker/etc/s6-overlay/s6-rc.d/init-config/run
           node --check scripts/backfill-chapter-metadata.mjs
+          node --check scripts/backfill-manga-number.mjs
+          node --check scripts/backfill-manga-metadata.mjs
+          node --check scripts/smanga-health-check.mjs
+          node scripts/backfill-manga-metadata.mjs --self-test
+          node scripts/smanga-health-check.mjs --self-test
+          node --check scripts/ci-verify-upgrade-script.mjs
+          node scripts/ci-verify-upgrade-script.mjs
           node --check scripts/audit-data-quality.mjs
           node --check scripts/ci-verify-mysql-latest.mjs
           node --check scripts/ci-verify-archives.mjs
@@ -132,6 +140,9 @@ jobs:
           TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
           ./scripts/build-docker-fork.sh "$TAG"
           docker image inspect "$TAG" --format '{{.Id}} {{json .Config.Labels}}'
+          # Issue #20/#21: 镜像自带 HEALTHCHECK，供 compose / docker 监控容器存活。
+          docker image inspect "$TAG" --format '{{json .Config.Healthcheck}}' | grep -q '/api/deploy/status'
+          echo 'Image HEALTHCHECK OK'
 
       - name: Verify MySQL Prisma client and init script inside image
         run: |
@@ -176,9 +187,18 @@ jobs:
 
             test -f /app/adonis/backfill-chapter-metadata.mjs
             node --check /app/adonis/backfill-chapter-metadata.mjs
+            test -f /app/adonis/backfill-manga-number.mjs
+            node --check /app/adonis/backfill-manga-number.mjs
+            test -f /app/adonis/backfill-manga-metadata.mjs
+            node --check /app/adonis/backfill-manga-metadata.mjs
+            node /app/adonis/backfill-manga-metadata.mjs --self-test
             test -f /app/adonis/audit-data-quality.mjs
             node --check /app/adonis/audit-data-quality.mjs
             test -f /app/adonis/app/utils/chapter_number.js
+            test -f /app/adonis/app/utils/manga_number.js
+            test -f /app/adonis/app/utils/streaming_zip.js
+            test -f /app/adonis/app/utils/startup_timing.js
+            test -f /app/adonis/app/services/count_cache_service.js
             test -f /app/adonis/app/services/pse_cache_service.js
             test -f /app/adonis/app/utils/frontend_assets.js
             test -f /app/adonis/app/utils/http_etag.js
@@ -279,6 +299,8 @@ jobs:
           docker logs smanga-pg-ci > /tmp/smanga-pg-ci.log 2>&1 || true
           grep -E '\[startup\]|\[timing\]' /tmp/smanga-pg-ci.log || true
           grep -q '\[startup\] HTTP ready in' /tmp/smanga-pg-ci.log
+          grep -q '\[startup\] stage=' /tmp/smanga-pg-ci.log
+          grep -q '\[init-config\] timing total=' /tmp/smanga-pg-ci.log
           grep -q '\[timing\] first request total=' /tmp/smanga-pg-ci.log
 
           # Issue #12: 验证后端静态资源缓存响应头（用 GET 的响应头，兼容仅 GET 的路由）。
@@ -302,6 +324,13 @@ jobs:
             exit 1
           fi
           echo 'OPDS ETag conditional request OK'
+
+          # Issue #21: 用轻量健康探测脚本对真实运行容器做一次 OPDS + 容器状态检查。
+          SMANGA_MONITOR_USER=ci_admin SMANGA_MONITOR_PASSWORD=ci_admin_pass \
+            node scripts/smanga-health-check.mjs --url=http://127.0.0.1:9797 \
+            --threshold-ms=3000 --no-state --container=smanga-pg-ci
+          echo 'Health check script OK'
+
           echo 'PostgreSQL special-character password migration OK'
           docker rm -f smanga-pg-ci >/dev/null 2>&1 || true
 

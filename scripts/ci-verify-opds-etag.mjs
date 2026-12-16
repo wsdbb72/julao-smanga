@@ -88,6 +88,8 @@ let media
 let pathRow
 let manga
 let chapter
+let tag
+let mangaTag
 
 try {
   admin = await prisma.user.create({
@@ -122,6 +124,11 @@ try {
       picNum: 1,
     },
   })
+  const tagName = `CI-ETag-Tag-${suffix}`
+  tag = await prisma.tag.create({ data: { tagName } })
+  mangaTag = await prisma.mangaTag.create({
+    data: { mangaId: manga.mangaId, tagId: tag.tagId },
+  })
 
   const adminLatest = await expectConditionalFeed('/api/opds/latest', adminName)
   await expectConditionalFeed('/api/opds', adminName)
@@ -132,6 +139,13 @@ try {
   await expectConditionalFeed(`/api/opds/chapter/${chapter.chapterId}`, adminName)
   await expectConditionalFeed('/api/opds/search?q=ETag', adminName)
   await expectConditionalFeed('/api/opds/opensearch.xml', adminName, 'public, max-age=3600')
+
+  // Issue #19: search by tag name; totalResults must reflect the filtered count.
+  const tagPath = `/api/opds/search?q=${encodeURIComponent(tagName)}`
+  await expectConditionalFeed(tagPath, adminName)
+  const tagSearch = await request(tagPath, { auth: adminName })
+  assert.match(tagSearch.body, /<opensearch:totalResults>1<\/opensearch:totalResults>/)
+  assert.match(tagSearch.body, /CI ETag Manga/)
 
   // viewer 无任何媒体权限：可见集与 admin 不同，ETag 必须不同且不能共享 304。
   const viewerLatest = await expectConditionalFeed('/api/opds/latest', viewerName)
@@ -181,6 +195,8 @@ try {
     `[opds-etag-ci] ETag/304 + per-user isolation + invalidation OK (admin=${adminLatest}, viewer=${viewerLatest})`
   )
 } finally {
+  if (mangaTag) await prisma.mangaTag.deleteMany({ where: { mangaTagId: mangaTag.mangaTagId } }).catch(() => {})
+  if (tag) await prisma.tag.deleteMany({ where: { tagId: tag.tagId } }).catch(() => {})
   if (chapter) await prisma.chapter.deleteMany({ where: { chapterId: chapter.chapterId } }).catch(() => {})
   if (manga) await prisma.manga.deleteMany({ where: { mangaId: manga.mangaId } }).catch(() => {})
   if (pathRow) await prisma.path.deleteMany({ where: { pathId: pathRow.pathId } }).catch(() => {})

@@ -11,7 +11,7 @@ Smanga 是一个自托管的漫画媒体库与阅读器，受 Emby 和 Plex 启�
 本仓库是 `wsdbb72/julao-smanga`，基于上游 [lkw199711/smanga](https://github.com/lkw199711/smanga) 的 Docker 部署 fork，主仓遵循 GNU GPL v2 许可证。
 
 - `smanga-adonis` 是独立后端仓库，上游 `package.json` 为 `UNLICENSED` 且没有 LICENSE 文件。
-- 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0020`，修复 P0-1、P0-2、P0-3、P0-4、P1-8、P1-10、OPDS `image`/PDF 章节 MIME、`.cbr` 类型映射、ZIP/EPUB/RAR/7z/img/image 的 `picNum` 回填、RAR/7z 章节解压、章节排序 tie-breaker、章节号解析与单本漫画扫描 `chapterNumber` 补写，并优化 OPDS/章节图片缓存、`/opds/latest` 覆盖索引与 MySQL `FORCE INDEX` 查询、首请求预热/懒加载与分段计时、OPDS-PSE 缩图磁盘缓存与静态资源/HTML 缓存头、OPDS 只读 feed ETag/304 条件请求、数据库连接串特殊字符编码、坏链接容错与访问边界。任意补丁校验或应用失败都会中止构建。
+- 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0023`，修复 P0-1、P0-4、P0-2、P0-3、P1-8、P1-10、OPDS `image`/PDF 章节 MIME、`.cbr` 映射、ZIP/EPUB/RAR/7z/img/image `picNum` 回填、RAR/7z 解压、章节排序、章节号解析、卷号解析、扫描 `chapterNumber` 补写、OPDS ETag/304、数据库 URL 编码，并加入流式 CBZ 下载、列表计数短缓存、OPDS 标签搜索、启动分段计时、PSE 缩图/静态资源缓存、首请求预热与坏链接容错等改进。任意补丁校验或应用失败都会中止构建。
 - 默认 `SMANGA_DB_CLIENT=mysql`，构建时生成 MySQL 版 Prisma Client；可用 `SMANGA_DB_CLIENT=sqlite` 或 `pgsql` 覆盖。`init-config` 启动时还会校验配置的数据库 provider，只有与镜像内不一致时才重新生成。
 - `init-config` 只在属主确实不同的时候递归 `chown`；`PUID=0/PGID=0` 或属主已经匹配时不会遍历写入 `/app` 和 `/data`，避免 overlayfs/RAID 上卡启动。
 - 没有本机 Node/npm 时，`scripts/build-docker-fork.sh` 会自动使用 `node:22-alpine3.22` 容器执行 `npm ci && npm run build-docker`。
@@ -35,6 +35,8 @@ Smanga 是一个自托管的漫画媒体库与阅读器，受 Emby 和 Plex 启�
 - 以后扫描新章节时：`.cbr` 按 `rar` 入库；`.zip/.cbz/.epub` 新章节直接写入 `picNum`；进入扫描任务的旧章节若 `picNum` 为空会自动补数，并修正 `chapter.mediaId` 与 `manga.mediaId` 不一致的问题。
 - RAR/7z 章节（Issue #11）：镜像内安装 Alpine `7zip`，RAR/CBR 使用随依赖打包的 `node-unrar-js`（WASM，无需系统 `unrar`），7z 使用 `node-7z + /usr/bin/7z`；`/api/chapter-images` 与 OPDS PSE 首次访问会自动按 `chapterType` 分派解压并写入 `compress` 缓存。损坏压缩包返回明确 422、未知格式返回 415，不再抛 500 堆栈。RAR 多卷压缩包不受支持（node-unrar-js 限制）。
 - 数据质量审计/修复（Issue #10）：镜像内置 `audit-data-quality.mjs`，只读输出元数据覆盖、chapterNumber 缺失/0/重复、`??`/乱码样例与 picNum 缺失分布；加 `--fix-chapter-numbers` 可按章节名提取（忽略日期/年份）或按 chapterId 顺序回填 NULL/0 章节号，重复执行幂等。元数据 tag/describe/author 与损坏的 GBK 名称不自动改写（本地 `.smanga`/`series.json`/`ComicInfo.xml` 可在重新扫描时读取；源文件已损坏的 `????` 路径需人工处理）。
+- 卷号回填（Issue #15）：镜像内置 `backfill-manga-number.mjs`，默认只读预览；只识别显式卷号（`Vol.12` / `第3卷` / `【01卷】` / `第十二卷`），不把年份、话数、普通数字当卷号；扫描新漫画与脚本共用 `app/utils/manga_number.js` 同一套解析规则。
+- 元数据回填（Issue #14）：镜像内置 `backfill-manga-metadata.mjs`，按标题查询 Bangumi / AniList，默认 dry-run 且只补缺失字段（`--min-score` 默认 0.92，严格匹配，`--overwrite` 才覆盖）。建议先 `--report` 导出候选人工复核，再用 `--from-report=... --apply` 写入；详见下方章节。
   ```bash
   # 只读审计
   docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node audit-data-quality.mjs'
@@ -82,6 +84,64 @@ docker pull wsdbb72/julao-smanga:latest
 - ETag 按 Basic Auth 当前用户的可见集渲染结果计算：不同媒体库权限/收藏的用户内容不同则 ETag 不同，403/401 鉴权先于条件判断，不会跨用户误 304。缺失数据时间的 entry 与 feed `updated` 使用确定性兜底时间，保证同一数据重复请求逐字节一致、重启后 ETag 仍可复用。
 - 未启用可选的 `Last-Modified` / `If-Modified-Since`：数据库更新时间是毫秒精度而 HTTP 日期只有秒精度，批量扫描同一秒内更新时可能误 304；内容哈希 ETag 更精确。
 - CI 会在 PostgreSQL 服务（数据库密码含 `@ : / # %` 等特殊字符）上创建临时用户/媒体库/漫画/章节夹具，验证第一次 `200 + ETag`、重复请求 `304` 且空 body、跨用户 ETag 隔离、403/401 优先以及内容变更后旧 ETag 失效；同一测试也覆盖数据库连接串 percent-encoding，避免特殊字符密码导致运行期连库失败。
+
+### 启动分段计时（Issue #17）
+
+- 后端在进程入口、ESM 导入、Adonis 生命周期（`initiating`/`booting`/`booted`/`starting`/`ready`）、路由/内核 preload 以及 HTTP 就绪处输出 `[startup] stage=<name> delta=<ms>ms total=<ms>ms`，定位到 HTTP ready 前的每一段耗时；`[startup] HTTP ready in ...` 保留。
+- 容器的 `init-config` 使用 `/proc/uptime` 记录 `[init-config] timing total=...ms ownership=...ms prisma=...ms migrations=...ms`，可区分属主检查、Prisma Client 生成与数据库迁移。
+- 这些日志只包含阶段名与毫秒数，不输出密钥或环境变量；运行 `docker logs smanga --since 5m | grep -E '\\[startup\\]|\\[init-config\\] timing'` 即可回归对比。
+
+### 流式 CBZ 下载（Issue #16）
+
+- 目录型章节的 `GET /api/opds/chapter/:chapterId/download` 不再用 AdmZip 在内存打包整章，而是按图片顺序逐文件流式输出 `application/vnd.comicbook+zip`。
+- ZIP 使用 STORE（图片本身已压缩）+ Data Descriptor 边读边写，CRC32/长度由流计算，内存占用与单张图片大小相关；支持 UTF-8 文件名。经典 ZIP 上限为 4 GiB / 65535 个条目，超限会返回明确错误。压缩包/RAR/7z/PDF 章节仍直接返回原始文件流。
+
+### 列表计数短缓存（Issue #18）
+
+- `/api/media` 的媒体总数与每个媒体库的 `mangaCount`、`/api/collect/mangas` 与 `/api/collect/chapters` 的分页总数、OPDS `/collects` 与 `/libraries/:mediaId` 的 `totalResults` 使用默认 10 秒的内存短缓存（按 Prisma 实例隔离、并发 miss 合并）；可用 `SMANGA_COUNT_CACHE_TTL_MS` 调整，设为 `0` 关闭缓存。
+- 新增/取消收藏时会立即清理收藏计数缓存；媒体库扫描、删改导致的数量变化最多延迟一个 TTL，列表数据本身始终实时查询。`/api/media` 响应保留原有 `_count.mangas` 兼容字段。
+
+### OPDS 搜索与标签（Issue #19）
+
+- `/api/opds/search?q=...` 的 `contains` 条件已覆盖 `mangaName`、`title`、`subTitle`、`author` 以及漫画关联的 `tagName`（`mangaTags -> tag`），分页 `totalResults` 与 `next`/`previous` 链接基于同一过滤条件计数。
+- 搜索按当前用户的媒体库权限过滤；结果与其它 OPDS feed 一样支持 ETag / `If-None-Match` 304。
+
+### 元数据回填（Issue #14）
+
+`backfill-manga-metadata.mjs` 是离线脚本，镜像构建时从公开仓库复制到 `/app/adonis/`，需要容器能访问 Bangumi / AniList 公共 API。**默认只做 dry-run，不写库**；标题必须严格匹配到阈值内，并过滤标题/作者同名 tag、年份与常见 meta tag。
+
+```bash
+# 先只检查 20 条缺失漫画，导出候选供人工复核
+docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node backfill-manga-metadata.mjs --limit=20 --report=/data/cache/metadata-review.json'
+
+# 人工确认/删改 candidates 后，用报告离线写入（不再访问外网）
+docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node backfill-manga-metadata.mjs --from-report=/data/cache/metadata-review.json --apply'
+
+# 或直接按阈值回填（默认只补空字段；--only 限定字段；--overwrite 才覆盖已有 author/describe）
+docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node backfill-manga-metadata.mjs --source=bangumi --only=author,describe --apply --limit=50'
+```
+
+- 源数据为第三方社区贡献，可能存在译名差异/同名作品；建议先 dry-run 或 `--report` 人工确认，不建议不加审核地批量覆盖已有元数据。Bangumi 单次请求默认间隔约 1.1 秒，可用 `--delay-ms` 调整；脚本会跳过已删除漫画（除非 `--include-deleted`）。
+- 标签按名称复用已有全局标签（`userId=null`），不会删除已有标签；写入前的合并策略为“仅补空”。
+
+### 升级、Dead 容器与健康探测（Issue #20 / #21）
+
+- **镜像 HEALTHCHECK**：`Dockerfile` 内置 `HEALTHCHECK`（每 30 秒访问 `http://127.0.0.1:${WEB_PORT:-9797}/api/deploy/status`，`start-period=60s`），`docker ps` 可直接看到 `healthy/unhealthy`。它只验证 HTTP 进程存活；OPDS + 数据库延迟由下面的探测脚本检查。
+- **Compose 升级脚本**：`scripts/upgrade-docker-fork.sh` 在 `docker compose up -d` 前后检测 `dead`/`removing` 容器并先 `docker rm -f`，compose up 失败或重建后进入 Dead 会清理并重试一次，最后等待 running/healthy：
+  ```bash
+  ./scripts/upgrade-docker-fork.sh -f docker-compose.yml -s smanga-nodejs
+  ./scripts/upgrade-docker-fork.sh -f /opt/smanga/docker-compose.yml -s speedtest \
+    --image=wsdbb72/julao-smanga:latest --health-url=http://127.0.0.1:9797/api/deploy/status
+  ```
+  Compose 示例里的 `image` 支持 `${SMANGA_IMAGE:-wsdbb72/julao-smanga:latest}` 覆盖；脚本也支持 `--skip-pull`、`--wait-seconds` 等参数。
+- **轻量监控（cron）**：`scripts/smanga-health-check.mjs` 用 Basic Auth 探测 `/api/opds/latest` 的 HTTP 状态与耗时，可同时 `docker inspect` 检查容器状态；异常时发送 webhook（`generic`/`slack`/`discord`/`feishu`/`dingtalk`/`ntfy`）或执行自定义 `--alert-command`，状态文件带冷却（默认 300 秒）和恢复通知：
+  ```bash
+  # 宿主机 crontab -e（示例：每 5 分钟）
+  */5 * * * * cd /opt/julao-smanga && SMANGA_MONITOR_USER='reader' SMANGA_MONITOR_PASSWORD='***' \
+    SMANGA_ALERT_WEBHOOK='https://hooks.example/...' node scripts/smanga-health-check.mjs \
+    --container=smanga --threshold-ms=500 >> /var/log/smanga-monitor.log 2>&1
+  ```
+  退出码 `0`=健康、`1`=异常（已尝试告警）、`2`=参数/运行错误；`--self-test` 可在离线 mock 服务上验证探测/告警/冷却/恢复。日志不会打印密码或 webhook URL 里的凭据。
 
 ## 主要功能
 

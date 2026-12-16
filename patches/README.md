@@ -28,6 +28,9 @@
 | `0018-pse-cache-static-headers.patch` | Issue #12 | OPDS-PSE `?width=N` 缩图按源文件指纹写入 `/data/cache/pse`（mtime/size/ino 自动失效、并发合并、LRU 预算）；启动清理保留 `pse/`；`/assets/` 响应 `public, max-age=31536000, immutable`，`index.html`/SPA 回退 `no-store` |
 | `0019-opds-etag-conditional-requests.patch` | Issue #13 | OPDS 只读 XML feed 返回基于最终内容的强 ETag + `Vary: Authorization`；`If-None-Match`（多值/弱比较/`*`）命中返回 304 无 body；feed/entry 缺失时间使用确定性兜底，保证 ETag 稳定；不同用户可见集 ETag 隔离 |
 | `0020-db-url-encoding.patch` | 部署/运行稳定性（Issue #13 CI） | 新增统一数据库 URL 构造器，对 MySQL/PostgreSQL 连接串中的用户名、密码和库名做 percent-encoding；运行时 PrismaClient、部署初始化和 `.env` 生成共用，修复密码含 `@ : / # %` 时运行期连库 500 |
+| `0021-manga-number-volume.patch` | Issue #15 | 新增 `manga_number` 解析器与单测；扫描任务只识别显式卷号（`Vol.xx`、`第X卷`、`XX卷`、`第X巻`、中文数字卷号、全角数字），解析失败保持空，不再把年份/话数/普通数字当卷号 |
+| `0022-startup-timing.patch` | Issue #17 | 新增启动分段计时：`bin/server.ts` 记录 ESM/Adonis 生命周期、start/env、HTTP 监听与 ready；`start/routes.ts`、`start/kernel.ts` 记录路由与 preload；每段输出 `[startup] stage=... delta=...ms total=...ms` |
+| `0023-opds-streaming-count-cache-tag-search.patch` | Issue #16 / #18 / #19 | 新增流式 ZIP 写入器（STORE + Data Descriptor，目录章节 CBZ 边读边写）；新增短 TTL 计数缓存（媒体库/漫画数/收藏/OPDS 计数，收藏变更主动失效）；OPDS 搜索增加漫画标签条件并保留精确分页总数 |
 
 `Dockerfile` 会在镜像构建阶段逐条执行 `git apply --check` 和 `git apply`。任意补丁校验或
 应用失败都会让 `docker build` 立即失败，不会继续生成“看起来打了补丁”的镜像。如果设置了
@@ -46,5 +49,5 @@
 ## 隐私/许可证说明
 
 `.gitignore` 已加入 `patches/*.patch`，避免以后无意提交更多后端补丁。当前已跟踪的
-`0001`–`0020` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
+`0001`–`0023` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
 请先移除这些补丁并改用 `SMANGA_ADONIS_APPLY_PATCH=false` 或私有后端仓。

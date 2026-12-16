@@ -21,7 +21,7 @@ services:
       - smanga-network
 
   smanga-nodejs:
-    image: wsdbb72/julao-smanga:latest
+    image: ${SMANGA_IMAGE:-wsdbb72/julao-smanga:latest}
     container_name: smanga
     ports:
       - "9797:9797"

@@ -1,6 +1,12 @@
 #!/usr/bin/with-contenv bash
 # shellcheck shell=bash
 
+# Issue #17: 用 /proc/uptime（10ms 精度，busybox 可用）记录 init-config 各阶段耗时。
+now_ms() {
+    awk '{printf "%d", $1 * 1000}' /proc/uptime
+}
+INIT_START_MS=$(now_ms)
+
 # 设置默认值
 DB_TYPE=${DB_TYPE:-sqlite}
 DB_HOST=${DB_HOST:-127.0.0.1}
@@ -259,6 +265,7 @@ ensure_owner /data/cache 0
 ensure_owner /data/bookmark 0
 ensure_owner /data/image-cache 0
 echo "[init-config] Ownership check complete."
+OWNERSHIP_DONE_MS=$(now_ms)
 
 cd /app/adonis || exit
 
@@ -295,8 +302,12 @@ try {
     process.exitCode = 1
 }
 NODE
+PRISMA_DONE_MS=$(now_ms)
 
 if ! HOME=/app s6-setuidgid smanga ./node_modules/.bin/prisma migrate deploy --schema="$SCHEMA_PATH"; then
     echo "[init-config] Failed to apply database migrations for $CLIENT" >&2
     exit 1
 fi
+
+INIT_END_MS=$(now_ms)
+echo "[init-config] timing total=$((INIT_END_MS - INIT_START_MS))ms ownership=$((OWNERSHIP_DONE_MS - INIT_START_MS))ms prisma=$((PRISMA_DONE_MS - OWNERSHIP_DONE_MS))ms migrations=$((INIT_END_MS - PRISMA_DONE_MS))ms"
