@@ -253,6 +253,27 @@ jobs:
             docker logs smanga-pg-ci
             exit 1
           fi
+          # 新库首次启动时 deploy=false（等待部署向导），Prisma 尚未初始化；OPDS 鉴权需要正常模式。
+          # 调用真实的 init-account 流程创建初始管理员、写入 deploy=true，并由 s6 自动重启服务。
+          curl -fsS -X POST http://127.0.0.1:9797/api/deploy/init-account \
+            -H 'Content-Type: application/json' \
+            -d '{"adminUser":"ci_admin","adminPass":"ci_admin_pass"}' >/dev/null
+          deployed=0
+          for i in $(seq 1 60); do
+            sleep 2
+            status_json=$(curl -s http://127.0.0.1:9797/api/deploy/status || true)
+            if printf '%s' "$status_json" | grep -q '"deploy":true'; then
+              deployed=1
+              break
+            fi
+          done
+          if [ "$deployed" != "1" ]; then
+            echo 'Service did not finish deploy initialization after init-account' >&2
+            docker logs smanga-pg-ci >&2 || true
+            exit 1
+          fi
+          # 轮询请求已触发重启后进程的首请求 [timing] 日志，稍等后统一采集。
+          sleep 1
           docker logs smanga-pg-ci 2>&1 | grep -E 'Prisma Client|Ownership|PostgreSQL' || true
           sleep 1
           docker logs smanga-pg-ci > /tmp/smanga-pg-ci.log 2>&1 || true
