@@ -141,9 +141,20 @@ jobs:
           TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
           ./scripts/build-docker-fork.sh "$TAG"
           docker image inspect "$TAG" --format '{{.Id}} {{json .Config.Labels}}'
-          # Issue #20/#21: 镜像自带 HEALTHCHECK，供 compose / docker 监控容器存活。
-          docker image inspect "$TAG" --format '{{json .Config.Healthcheck}}' | grep -q '/api/deploy/status'
-          echo 'Image HEALTHCHECK OK'
+          # Issue #20/#21/#23: 镜像自带 HEALTHCHECK，供 compose / docker 监控容器存活。
+          # 必须保留运行时 shell 的 ${WEB_PORT:-9797}（不能是字面 $$ 或构建期写死的 PID）。
+          HC_JSON=$(docker image inspect "$TAG" --format '{{json .Config.Healthcheck}}')
+          python3 - "$HC_JSON" <<'PY'
+          import json, sys
+          hc = json.loads(sys.argv[1])
+          test = hc.get("Test") or []
+          assert test and test[0] == "CMD-SHELL", f"unexpected HEALTHCHECK test: {test!r}"
+          cmd = test[1] if len(test) > 1 else ""
+          assert "/api/deploy/status" in cmd, f"missing health endpoint: {cmd!r}"
+          assert "$$" not in cmd, f"HEALTHCHECK contains literal $$: {cmd!r}"
+          assert "${WEB_PORT:-9797}" in cmd, f"HEALTHCHECK lost runtime port expansion: {cmd!r}"
+          print(f"Image HEALTHCHECK command OK: {cmd}")
+          PY
 
       - name: Verify MySQL Prisma client and init script inside image
         run: |
@@ -335,6 +346,12 @@ jobs:
             exit 1
           fi
           echo 'OPDS ETag conditional request OK'
+
+          # Issue #23: 在运行中的容器内执行镜像自带的 HEALTHCHECK 命令，验证 sh 能展开端口。
+          HC_CMD=$(docker inspect --format '{{json .Config.Healthcheck.Test}}' smanga-pg-ci | \
+            python3 -c 'import json,sys; t=json.load(sys.stdin); assert t[0] == "CMD-SHELL"; print(t[1])')
+          docker exec smanga-pg-ci sh -c "$HC_CMD"
+          echo 'Image HEALTHCHECK command OK'
 
           # Issue #21: 用轻量健康探测脚本对真实运行容器做一次 OPDS + 容器状态检查。
           SMANGA_MONITOR_USER=ci_admin SMANGA_MONITOR_PASSWORD=ci_admin_pass \

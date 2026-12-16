@@ -126,7 +126,7 @@ docker exec smanga sh -c 'cd /app/adonis && set -a && . ./.env && set +a && node
 
 ### 升级、Dead 容器与健康探测（Issue #20 / #21）
 
-- **镜像 HEALTHCHECK**：`Dockerfile` 内置 `HEALTHCHECK`（每 30 秒访问 `http://127.0.0.1:${WEB_PORT:-9797}/api/deploy/status`，`start-period=60s`），`docker ps` 可直接看到 `healthy/unhealthy`。它只验证 HTTP 进程存活；OPDS + 数据库延迟由下面的探测脚本检查。
+- **镜像 HEALTHCHECK**：`Dockerfile` 内置 `HEALTHCHECK`（每 30 秒访问 `http://127.0.0.1:${WEB_PORT:-9797}/api/deploy/status`，`start-period=60s`），`docker ps` 可直接看到 `healthy/unhealthy`。它只验证 HTTP 进程存活；OPDS + 数据库延迟由下面的探测脚本检查。CI 会检查镜像的 Healthcheck 命令保留运行时端口展开（不含字面 `$$`），并在运行中的测试容器内实际执行该命令。
 - **Compose 升级脚本**：`scripts/upgrade-docker-fork.sh` 在 `docker compose up -d` 前后检测 `dead`/`removing` 容器并先 `docker rm -f`，compose up 失败或重建后进入 Dead 会清理并重试一次，最后等待 running/healthy：
   ```bash
   ./scripts/upgrade-docker-fork.sh -f docker-compose.yml -s smanga-nodejs
