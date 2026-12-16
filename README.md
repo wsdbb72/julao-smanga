@@ -11,7 +11,7 @@ Smanga 是一个自托管的漫画媒体库与阅读器，受 Emby 和 Plex 启�
 本仓库是 `wsdbb72/julao-smanga`，基于上游 [lkw199711/smanga](https://github.com/lkw199711/smanga) 的 Docker 部署 fork，主仓遵循 GNU GPL v2 许可证。
 
 - `smanga-adonis` 是独立后端仓库，上游 `package.json` 为 `UNLICENSED` 且没有 LICENSE 文件。
-- 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0017`，修复 P0-1、P0-2、P0-3、P0-4、P1-8、P1-10、OPDS `image`/PDF 章节 MIME、`.cbr` 类型映射、ZIP/EPUB/RAR/7z/img/image 的 `picNum` 回填、RAR/7z 章节解压、章节排序 tie-breaker、章节号解析与单本漫画扫描 `chapterNumber` 补写，并优化 OPDS/章节图片缓存、`/opds/latest` 覆盖索引与 MySQL `FORCE INDEX` 查询、首请求预热/懒加载与分段计时、坏链接容错与访问边界。任意补丁校验或应用失败都会中止构建。
+- 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0018`，修复 P0-1、P0-2、P0-3、P0-4、P1-8、P1-10、OPDS `image`/PDF 章节 MIME、`.cbr` 类型映射、ZIP/EPUB/RAR/7z/img/image 的 `picNum` 回填、RAR/7z 章节解压、章节排序 tie-breaker、章节号解析与单本漫画扫描 `chapterNumber` 补写，并优化 OPDS/章节图片缓存、`/opds/latest` 覆盖索引与 MySQL `FORCE INDEX` 查询、首请求预热/懒加载与分段计时、OPDS-PSE 缩图磁盘缓存与静态资源/HTML 缓存头、坏链接容错与访问边界。任意补丁校验或应用失败都会中止构建。
 - 默认 `SMANGA_DB_CLIENT=mysql`，构建时生成 MySQL 版 Prisma Client；可用 `SMANGA_DB_CLIENT=sqlite` 或 `pgsql` 覆盖。`init-config` 启动时还会校验配置的数据库 provider，只有与镜像内不一致时才重新生成。
 - `init-config` 只在属主确实不同的时候递归 `chown`；`PUID=0/PGID=0` 或属主已经匹配时不会遍历写入 `/app` 和 `/data`，避免 overlayfs/RAID 上卡启动。
 - 没有本机 Node/npm 时，`scripts/build-docker-fork.sh` 会自动使用 `node:22-alpine3.22` 容器执行 `npm ci && npm run build-docker`。
@@ -67,6 +67,13 @@ GitHub Actions 工作流 `Build julao-smanga Docker image` 会在手动触发时
 ```bash
 docker pull wsdbb72/julao-smanga:latest
 ```
+
+### 缓存策略与 Nginx 示例（Issue #12）
+
+- **OPDS-PSE 缩图磁盘缓存**：`GET /api/opds/chapter/:chapterId/page/:page?width=N` 的缩图写入 `/data/cache/pse/<chapterId>/<page>-w<width>-<指纹>.jpg`。指纹包含源文件真实路径、mtime/size/ino、目标宽度和编码版本；章节压缩包重新解压或源图变化后会自动生成新键并淘汰旧缩图。容器启动清理 `/data/cache` 临时文件时会保留 `pse/` 目录，因此重启/升级后仍可复用。相同缩图并发请求会合并编码（最多 2 个并发 sharp 任务），磁盘缓存默认按 LRU 限制在 512MB，可用环境变量 `SMANGA_PSE_CACHE_MAX_MB` 调整（设为 `0` 关闭磁盘写入）。缩图响应带 `Cache-Control: private, max-age=86400` 与 `X-PSE-Cache: hit|miss|bypass`；`private` 表示只允许用户自己的浏览器缓存，Cloudflare/CDN 不会跨用户共享鉴权图片。
+- **前端静态资源长缓存**：`vite.config.ts` 让所有 `/assets/` 产物（包括 `axios`、`vue`、`element-plus` 等 vendor chunk）都带内容哈希。后端对 `/assets/*` 返回 `Cache-Control: public, max-age=31536000, immutable`，对 `/index.html` 与 SPA 回退页返回 `no-store`，其它根目录静态文件使用 1 小时缓存。
+- **Nginx 反向代理示例**：见 [`deploy/nginx/smanga.conf.example`](deploy/nginx/smanga.conf.example)。示例把 `/assets/` 设为一年 `immutable`、`/index.html` 与前端路由回退设为 `no-store`，并让 `/api/`（OPDS/图片）透传后端缓存头。复制到 `/etc/nginx/conf.d/smanga.conf` 后执行 `nginx -t && nginx -s reload` 即可；Cloudflare 等 CDN 会按这些响应头缓存 `/assets/`，而 HTML 始终回源，避免升级后旧 JS/CSS 残留。
+- 自行维护 Nginx 时不要把没有内容哈希的固定文件名设为 `immutable`；本 fork 的 Vite 构建产物已全部哈希，CI 会检查 `/assets/` 哈希命名和上述响应头，防止回退。
 
 ## 主要功能
 

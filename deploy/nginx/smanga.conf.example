@@ -1,0 +1,73 @@
+# julao-smanga Nginx 反向代理示例（Issue #12）
+#
+# 用法：
+#   1. 复制为 /etc/nginx/conf.d/smanga.conf
+#   2. 修改 server_name，并按需启用 HTTPS / 证书配置
+#   3. nginx -t && nginx -s reload
+#
+# 缓存策略（与后端 app/utils/frontend_assets.ts 保持一致）：
+#   - /assets/：Vite 产物全部带内容哈希（见 vite.config.ts），一年 immutable；
+#     Cloudflare 等 CDN 可缓存这些文件，升级后由新的 index.html 引用新哈希。
+#   - /index.html 与 SPA 回退：no-store，确保发布后立即拿到新的 HTML。
+#   - /api/：不覆盖 Cache-Control，透传后端的 OPDS / 图片 / PSE 缩图缓存头。
+
+server {
+    listen 80;
+    server_name manga.example.com;
+
+    # 如需 HTTPS，可改为：
+    # listen 443 ssl http2;
+    # ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    # ssl_certificate_key /etc/nginx/certs/privkey.pem;
+
+    client_max_body_size 100m;
+
+    # 带内容哈希的前端构建产物：长期不可变缓存。
+    location ^~ /assets/ {
+        proxy_pass http://127.0.0.1:9797;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_hide_header Cache-Control;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        access_log off;
+    }
+
+    # SPA 入口必须不缓存，避免升级后仍引用旧版资源哈希。
+    location = /index.html {
+        proxy_pass http://127.0.0.1:9797;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_hide_header Cache-Control;
+        add_header Cache-Control "no-store";
+    }
+
+    # API 与 OPDS：透传后端设置的 Cache-Control（包括 private 缩图缓存）。
+    location ^~ /api/ {
+        proxy_pass http://127.0.0.1:9797;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+    }
+
+    # 前端路由回退（/manga/123 等）同样返回 no-store 的 index.html。
+    location / {
+        proxy_pass http://127.0.0.1:9797;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_hide_header Cache-Control;
+        add_header Cache-Control "no-store";
+    }
+}

@@ -8,9 +8,6 @@ import AutoImport from 'unplugin-auto-import/vite';
 import Components from 'unplugin-vue-components/vite';
 import {ElementPlusResolver} from 'unplugin-vue-components/resolvers';
 
-// 定义需要手动分块的库
-const nameOutHash = ['axios', 'lodash', 'element-plus', 'echarts', 'vue', 'vue-router', 'pinia', 'vue-i18n', 'vendor'];
-
 // 路径解析函数
 const pathResolve = (dir: string) => resolve(__dirname, dir);
 
@@ -79,17 +76,10 @@ export default defineConfig(({command, mode}): UserConfig => {
       rollupOptions: {
         // 分割代码
         output: {
-          // 自定义文件名格式，为特定chunk设置不带哈希值的文件名
+          // Issue #12：`/assets/` 使用一年 immutable 缓存，所有 JS chunk 必须带内容哈希。
+          // 不能为 axios/vue/echarts 等 vendor chunk 使用固定文件名，否则升级后会命中旧缓存。
           entryFileNames: 'assets/[name]-[hash].js',
-          // 为特定chunk设置固定文件名（不带哈希值）
-          chunkFileNames: chunkInfo => {
-            // 对特定的chunk使用固定名称（不带哈希）
-            if (nameOutHash.includes(chunkInfo.name)) {
-              return `assets/${chunkInfo.name}.js`;
-            }
-            // 其他chunk保持默认的哈希文件名
-            return 'assets/[name]-[hash].js';
-          },
+          chunkFileNames: 'assets/[name]-[hash].js',
           // manualChunks: {},
           manualChunks: {
             //   // 开发环境中可以包含所有模块

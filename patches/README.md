@@ -25,6 +25,7 @@
 | `0015-cold-start-timing-lazy-imports.patch` | Issue #9 冷启动 | 首请求分段计时（启动/模块加载/auth/query/render）；OPDS 路径懒加载 sharp/adm-zip/unzip；HTTP 就绪前预热常用中间件、OPDS 控制器与鉴权查询 |
 | `0016-rar-7z-extraction.patch` | Issue #11 | 新增统一压缩章节解压分派：zip→adm-zip、rar/cbr→node-unrar-js（WASM）、7z→node-7z；chapter-images 与 OPDS PSE 支持 RAR/7z 解压；不支持/损坏格式返回 415/422 而非 500 |
 | `0017-single-volume-chapter-number.patch` | 扫描 chapterNumber=NULL | 单本漫画（mediaType=1）新章节补写 `chapterNumber: this.chapter_number(mangaName)`；手动新增章节未传 chapterNumber 时按章节名提取兜底 |
+| `0018-pse-cache-static-headers.patch` | Issue #12 | OPDS-PSE `?width=N` 缩图按源文件指纹写入 `/data/cache/pse`（mtime/size/ino 自动失效、并发合并、LRU 预算）；启动清理保留 `pse/`；`/assets/` 响应 `public, max-age=31536000, immutable`，`index.html`/SPA 回退 `no-store` |
 
 `Dockerfile` 会在镜像构建阶段逐条执行 `git apply --check` 和 `git apply`。任意补丁校验或
 应用失败都会让 `docker build` 立即失败，不会继续生成“看起来打了补丁”的镜像。如果设置了
@@ -43,5 +44,5 @@
 ## 隐私/许可证说明
 
 `.gitignore` 已加入 `patches/*.patch`，避免以后无意提交更多后端补丁。当前已跟踪的
-`0001`–`0017` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
+`0001`–`0018` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
 请先移除这些补丁并改用 `SMANGA_ADONIS_APPLY_PATCH=false` 或私有后端仓。

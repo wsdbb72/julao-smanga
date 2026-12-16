@@ -32,6 +32,7 @@ on:
       - 'docker-compose*.yml'
       - 'docker-compose-pgsql.yml'
       - '.github/workflows/docker-fork.yml'
+      - 'deploy/**'
       - 'package.json'
       - 'package-lock.json'
   pull_request:
@@ -51,6 +52,7 @@ on:
       - 'docker-compose*.yml'
       - 'docker-compose-pgsql.yml'
       - '.github/workflows/docker-fork.yml'
+      - 'deploy/**'
       - 'package.json'
       - 'package-lock.json'
 
@@ -110,10 +112,18 @@ jobs:
           node --check scripts/audit-data-quality.mjs
           node --check scripts/ci-verify-mysql-latest.mjs
           node --check scripts/ci-verify-archives.mjs
+          node --check scripts/ci-verify-pse-cache.mjs
           for file in docker-compose.yml docker-compose-pgsql.yml; do
             SMANGA_DB_PASSWORD='ci-generated-password' docker compose -f "$file" config --format json > "/tmp/${file}.json"
             python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); p=c["services"]["postgres"]; s=c["services"]["smanga-nodejs"]; assert not p.get("ports"); assert p["environment"]["POSTGRES_PASSWORD"]=="ci-generated-password"; assert s["environment"]["DB_PASSWORD"]=="ci-generated-password"' "/tmp/${file}.json"
           done
+
+      - name: Validate nginx example config
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD/deploy/nginx/smanga.conf.example:/etc/nginx/conf.d/default.conf:ro" \
+            nginx:1.27-alpine nginx -t
 
       - name: Build Docker image
         run: |
@@ -168,6 +178,19 @@ jobs:
             test -f /app/adonis/audit-data-quality.mjs
             node --check /app/adonis/audit-data-quality.mjs
             test -f /app/adonis/app/utils/chapter_number.js
+            test -f /app/adonis/app/services/pse_cache_service.js
+            test -f /app/adonis/app/utils/frontend_assets.js
+
+            # Issue #12：/assets/ 全部为带内容哈希的 Vite 产物，才能安全使用 immutable。
+            test -d /app/smanga-website/assets
+            UNHASHED=$(cd /app/smanga-website/assets && ls -1 \
+              | grep -Ev "^.+(-|\.)[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+(\.map)?$" || true)
+            if [ -n "$UNHASHED" ]; then
+              echo "Unhashed frontend assets found:" >&2
+              echo "$UNHASHED" >&2
+              exit 1
+            fi
+            echo "All frontend /assets files are content-hashed"
 
             for provider in mysql pgsql sqlite; do
               test -f "/app/adonis/prisma/$provider/migrations/20261216090000_manga_latest_index/migration.sql"
@@ -188,6 +211,15 @@ jobs:
             --entrypoint node \
             "$TAG" /app/adonis/ci-verify-archives.mjs
           rm -f /tmp/FolderTest.rar
+
+      - name: Verify PSE thumbnail cache inside image
+        run: |
+          set -euo pipefail
+          TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
+          docker run --rm \
+            -v "$PWD/scripts/ci-verify-pse-cache.mjs:/app/adonis/ci-verify-pse-cache.mjs:ro" \
+            --entrypoint node \
+            "$TAG" /app/adonis/ci-verify-pse-cache.mjs
 
       - name: Test PostgreSQL special-character password startup
         run: |
@@ -223,6 +255,20 @@ jobs:
           grep -E '\[startup\]|\[timing\]' /tmp/smanga-pg-ci.log || true
           grep -q '\[startup\] HTTP ready in' /tmp/smanga-pg-ci.log
           grep -q '\[timing\] first request total=' /tmp/smanga-pg-ci.log
+
+          # Issue #12: 验证后端静态资源缓存响应头（用 GET 的响应头，兼容仅 GET 的路由）。
+          ROOT_HEADERS=$(curl -s -D - -o /dev/null http://127.0.0.1:9797/ | tr -d '\r')
+          printf '%s\n' "$ROOT_HEADERS" | grep -qi '^cache-control: no-store$'
+          INDEX_HEADERS=$(curl -s -D - -o /dev/null http://127.0.0.1:9797/index.html | tr -d '\r')
+          printf '%s\n' "$INDEX_HEADERS" | grep -qi '^cache-control: no-store$'
+          SPA_HEADERS=$(curl -s -D - -o /dev/null -H 'Accept: text/html' http://127.0.0.1:9797/some/spa/route | tr -d '\r')
+          printf '%s\n' "$SPA_HEADERS" | grep -qi '^cache-control: no-store$'
+          HTML_BODY=$(curl -s http://127.0.0.1:9797/)
+          ASSET_PATH=$(printf '%s' "$HTML_BODY" | grep -oE '/assets/index-[^"]+\.js' | sed -n '1p')
+          test -n "$ASSET_PATH"
+          ASSET_HEADERS=$(curl -s -D - -o /dev/null "http://127.0.0.1:9797$ASSET_PATH" | tr -d '\r')
+          printf '%s\n' "$ASSET_HEADERS" | grep -qi '^cache-control: public, max-age=31536000, immutable$'
+          echo "Frontend cache headers OK ($ASSET_PATH)"
           echo 'PostgreSQL special-character password migration OK'
           docker rm -f smanga-pg-ci >/dev/null 2>&1 || true
 
