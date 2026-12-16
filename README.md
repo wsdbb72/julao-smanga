@@ -11,7 +11,7 @@ Smanga 是一个自托管的漫画媒体库与阅读器，受 Emby 和 Plex 启�
 本仓库是 `wsdbb72/julao-smanga`，基于上游 [lkw199711/smanga](https://github.com/lkw199711/smanga) 的 Docker 部署 fork，主仓遵循 GNU GPL v2 许可证。
 
 - `smanga-adonis` 是独立后端仓库，上游 `package.json` 为 `UNLICENSED` 且没有 LICENSE 文件。
-- 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0018`，修复 P0-1、P0-2、P0-3、P0-4、P1-8、P1-10、OPDS `image`/PDF 章节 MIME、`.cbr` 类型映射、ZIP/EPUB/RAR/7z/img/image 的 `picNum` 回填、RAR/7z 章节解压、章节排序 tie-breaker、章节号解析与单本漫画扫描 `chapterNumber` 补写，并优化 OPDS/章节图片缓存、`/opds/latest` 覆盖索引与 MySQL `FORCE INDEX` 查询、首请求预热/懒加载与分段计时、OPDS-PSE 缩图磁盘缓存与静态资源/HTML 缓存头、坏链接容错与访问边界。任意补丁校验或应用失败都会中止构建。
+- 本仓库的 `Dockerfile` 将后端固定到上游 `a51be3ee83751caaaf964c9a5f07e1fcb3ad994b`，并自动应用 `patches/0001`–`0019`，修复 P0-1、P0-2、P0-3、P0-4、P1-8、P1-10、OPDS `image`/PDF 章节 MIME、`.cbr` 类型映射、ZIP/EPUB/RAR/7z/img/image 的 `picNum` 回填、RAR/7z 章节解压、章节排序 tie-breaker、章节号解析与单本漫画扫描 `chapterNumber` 补写，并优化 OPDS/章节图片缓存、`/opds/latest` 覆盖索引与 MySQL `FORCE INDEX` 查询、首请求预热/懒加载与分段计时、OPDS-PSE 缩图磁盘缓存与静态资源/HTML 缓存头、OPDS 只读 feed ETag/304 条件请求、坏链接容错与访问边界。任意补丁校验或应用失败都会中止构建。
 - 默认 `SMANGA_DB_CLIENT=mysql`，构建时生成 MySQL 版 Prisma Client；可用 `SMANGA_DB_CLIENT=sqlite` 或 `pgsql` 覆盖。`init-config` 启动时还会校验配置的数据库 provider，只有与镜像内不一致时才重新生成。
 - `init-config` 只在属主确实不同的时候递归 `chown`；`PUID=0/PGID=0` 或属主已经匹配时不会遍历写入 `/app` 和 `/data`，避免 overlayfs/RAID 上卡启动。
 - 没有本机 Node/npm 时，`scripts/build-docker-fork.sh` 会自动使用 `node:22-alpine3.22` 容器执行 `npm ci && npm run build-docker`。
@@ -74,6 +74,13 @@ docker pull wsdbb72/julao-smanga:latest
 - **前端静态资源长缓存**：`vite.config.ts` 让所有 `/assets/` 产物（包括 `axios`、`vue`、`element-plus` 等 vendor chunk）都带内容哈希。后端对 `/assets/*` 返回 `Cache-Control: public, max-age=31536000, immutable`，对 `/index.html` 与 SPA 回退页返回 `no-store`，其它根目录静态文件使用 1 小时缓存。
 - **Nginx 反向代理示例**：见 [`deploy/nginx/smanga.conf.example`](deploy/nginx/smanga.conf.example)。示例把 `/assets/` 设为一年 `immutable`、`/index.html` 与前端路由回退设为 `no-store`，并让 `/api/`（OPDS/图片）透传后端缓存头。复制到 `/etc/nginx/conf.d/smanga.conf` 后执行 `nginx -t && nginx -s reload` 即可；Cloudflare 等 CDN 会按这些响应头缓存 `/assets/`，而 HTML 始终回源，避免升级后旧 JS/CSS 残留。
 - 自行维护 Nginx 时不要把没有内容哈希的固定文件名设为 `immutable`；本 fork 的 Vite 构建产物已全部哈希，CI 会检查 `/assets/` 哈希命名和上述响应头，防止回退。
+
+### OPDS 条件请求（Issue #13）
+
+- `/api/opds` 下所有只读 XML feed（根目录、`/latest`、`/collects`、`/libraries`、`/libraries/:mediaId`、`/manga/:mangaId`、`/chapter/:chapterId`、`/search`、`/opensearch.xml`）都返回基于最终 XML 内容的强 `ETag`（sha256 前 32 位），带 `Vary: Authorization`；feed 保留原有 `Cache-Control: no-cache`（OpenSearch 为 `public, max-age=3600`）。
+- 客户端重验证时携带 `If-None-Match`（支持多值列表、`W/` 弱比较与 `*`）：匹配返回 `304 Not Modified` 且无响应体，并保留 `ETag`、`Cache-Control`、`Vary`。即使请求同时带 `Cache-Control: no-cache`（例如 Node fetch 的默认行为）也能正常命中 304。
+- ETag 按 Basic Auth 当前用户的可见集渲染结果计算：不同媒体库权限/收藏的用户内容不同则 ETag 不同，403/401 鉴权先于条件判断，不会跨用户误 304。缺失数据时间的 entry 与 feed `updated` 使用确定性兜底时间，保证同一数据重复请求逐字节一致、重启后 ETag 仍可复用。
+- 未启用可选的 `Last-Modified` / `If-Modified-Since`：数据库更新时间是毫秒精度而 HTTP 日期只有秒精度，批量扫描同一秒内更新时可能误 304；内容哈希 ETag 更精确。
 
 ## 主要功能
 

@@ -113,6 +113,7 @@ jobs:
           node --check scripts/ci-verify-mysql-latest.mjs
           node --check scripts/ci-verify-archives.mjs
           node --check scripts/ci-verify-pse-cache.mjs
+          node --check scripts/ci-verify-opds-etag.mjs
           for file in docker-compose.yml docker-compose-pgsql.yml; do
             SMANGA_DB_PASSWORD='ci-generated-password' docker compose -f "$file" config --format json > "/tmp/${file}.json"
             python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); p=c["services"]["postgres"]; s=c["services"]["smanga-nodejs"]; assert not p.get("ports"); assert p["environment"]["POSTGRES_PASSWORD"]=="ci-generated-password"; assert s["environment"]["DB_PASSWORD"]=="ci-generated-password"' "/tmp/${file}.json"
@@ -180,6 +181,7 @@ jobs:
             test -f /app/adonis/app/utils/chapter_number.js
             test -f /app/adonis/app/services/pse_cache_service.js
             test -f /app/adonis/app/utils/frontend_assets.js
+            test -f /app/adonis/app/utils/http_etag.js
 
             # Issue #12：/assets/ 全部为带内容哈希的 Vite 产物，才能安全使用 immutable。
             test -d /app/smanga-website/assets
@@ -234,6 +236,7 @@ jobs:
             -e 'DB_PASSWORD=p@ss:/#%25word' \
             -e DB_DATABASE=smanga \
             -e PUID=0 -e PGID=0 \
+            -v "$PWD/scripts/ci-verify-opds-etag.mjs:/app/adonis/ci-verify-opds-etag.mjs:ro" \
             "$TAG" >/dev/null
           ok=0
           for i in $(seq 1 60); do
@@ -269,6 +272,10 @@ jobs:
           ASSET_HEADERS=$(curl -s -D - -o /dev/null "http://127.0.0.1:9797$ASSET_PATH" | tr -d '\r')
           printf '%s\n' "$ASSET_HEADERS" | grep -qi '^cache-control: public, max-age=31536000, immutable$'
           echo "Frontend cache headers OK ($ASSET_PATH)"
+
+          # Issue #13: 在已迁移 PostgreSQL 且运行中的服务上验证 OPDS ETag / If-None-Match -> 304。
+          docker exec -w /app/adonis smanga-pg-ci node ci-verify-opds-etag.mjs
+          echo 'OPDS ETag conditional request OK'
           echo 'PostgreSQL special-character password migration OK'
           docker rm -f smanga-pg-ci >/dev/null 2>&1 || true
 
