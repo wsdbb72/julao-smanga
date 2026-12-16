@@ -49,7 +49,11 @@ async function request(path, { auth, headers } = {}) {
 
 async function expectConditionalFeed(path, auth, expectedCacheControl = 'no-cache') {
   const first = await request(path, { auth })
-  assert.equal(first.status, 200, `${path} expected 200, got ${first.status}`)
+  assert.equal(
+    first.status,
+    200,
+    `${path} expected 200, got ${first.status}; body=${first.body.slice(0, 500)}`
+  )
   const etag = first.headers.get('etag') || ''
   assert.match(etag, /^"[^"\s]+"$/, `${path} expected strong ETag, got ${JSON.stringify(etag)}`)
   assert.equal(first.headers.get('cache-control'), expectedCacheControl, `${path} cache-control`)

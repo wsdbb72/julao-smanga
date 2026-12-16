@@ -182,6 +182,7 @@ jobs:
             test -f /app/adonis/app/services/pse_cache_service.js
             test -f /app/adonis/app/utils/frontend_assets.js
             test -f /app/adonis/app/utils/http_etag.js
+            test -f /app/adonis/app/utils/database_url.js
 
             # Issue #12：/assets/ 全部为带内容哈希的 Vite 产物，才能安全使用 immutable。
             test -d /app/smanga-website/assets
@@ -274,7 +275,11 @@ jobs:
           echo "Frontend cache headers OK ($ASSET_PATH)"
 
           # Issue #13: 在已迁移 PostgreSQL 且运行中的服务上验证 OPDS ETag / If-None-Match -> 304。
-          docker exec -w /app/adonis smanga-pg-ci node ci-verify-opds-etag.mjs
+          if ! docker exec -w /app/adonis smanga-pg-ci node ci-verify-opds-etag.mjs; then
+            echo 'OPDS ETag CI failed; container logs:' >&2
+            docker logs smanga-pg-ci >&2 || true
+            exit 1
+          fi
           echo 'OPDS ETag conditional request OK'
           echo 'PostgreSQL special-character password migration OK'
           docker rm -f smanga-pg-ci >/dev/null 2>&1 || true
