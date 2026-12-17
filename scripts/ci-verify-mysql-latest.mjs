@@ -24,6 +24,10 @@ const migration2 = fs.readFileSync(
   '/app/adonis/prisma/mysql/migrations/20261216120000_manga_latest_covering_index/migration.sql',
   'utf8'
 )
+const migration3 = fs.readFileSync(
+  '/app/adonis/prisma/mysql/migrations/20261218090000_manga_library_name_index/migration.sql',
+  'utf8'
+)
 
 const conn = await mysql.createConnection({
   host,
@@ -36,6 +40,15 @@ const conn = await mysql.createConnection({
 
 async function indexColumns() {
   const [rows] = await conn.query("SHOW INDEX FROM `manga` WHERE Key_name = 'idxMangaLatest'")
+  return [...rows]
+    .sort((a, b) => a.Seq_in_index - b.Seq_in_index)
+    .map((row) => row.Column_name)
+}
+
+async function libraryIndexColumns() {
+  const [rows] = await conn.query(
+    "SHOW INDEX FROM `manga` WHERE Key_name = 'idxMangaLibraryName'"
+  )
   return [...rows]
     .sort((a, b) => a.Seq_in_index - b.Seq_in_index)
     .map((row) => row.Column_name)
@@ -92,6 +105,25 @@ try {
     'pathId',
   ])
   console.log('[mysql-ci] migrations -> idxMangaLatest covering columns OK, idempotent')
+
+  // Issue #27: 媒体库列表按 mangaName/mangaId 排序分页使用新的窄索引，迁移可重复执行。
+  await conn.query(migration3)
+  assert.deepEqual(await libraryIndexColumns(), [
+    'mediaId',
+    'deleteFlag',
+    'mangaName',
+    'mangaId',
+    'pathId',
+  ])
+  await conn.query(migration3)
+  assert.deepEqual(await libraryIndexColumns(), [
+    'mediaId',
+    'deleteFlag',
+    'mangaName',
+    'mangaId',
+    'pathId',
+  ])
+  console.log('[mysql-ci] idxMangaLibraryName migration OK, idempotent')
 
   const [media1] = await conn.query("INSERT INTO media (mediaName) VALUES ('CI Library 1')")
   const [media2] = await conn.query("INSERT INTO media (mediaName) VALUES ('CI Library 2')")
@@ -174,7 +206,28 @@ try {
   assert.ok(!viewerList.some((row) => row.mangaName === 'CI Manga 4999'))
   assert.equal(Number(viewerCount.total), 2500)
 
-  console.log('[mysql-ci] MySQL 8.1 migration + covering index + EXPLAIN + result checks passed')
+  // Issue #27: /opds/libraries/:mediaId 窄列排序分页（标量 pathId 过滤 + idxMangaLibraryName）。
+  const libraryListSql = `SELECT m.\`mangaId\` AS \`mangaId\`, m.\`mangaName\` AS \`mangaName\`
+    FROM \`manga\` AS m
+    WHERE m.\`mediaId\` = ${media1.insertId}
+      AND m.\`deleteFlag\` = 0
+      AND m.\`pathId\` IN (${adminPaths.join(',')})
+    ORDER BY m.\`mangaName\` ASC, m.\`mangaId\` ASC
+    LIMIT 30 OFFSET 0`
+  const [libraryExplain] = await conn.query(`EXPLAIN ${libraryListSql}`)
+  console.log('[mysql-ci] library EXPLAIN:', JSON.stringify(libraryExplain))
+  assert.equal(String(libraryExplain[0]?.key || '').toLowerCase(), 'idxmangalibraryname')
+  assert.ok(
+    !/filesort|temporary/i.test(libraryExplain[0]?.Extra || ''),
+    `library Extra=${libraryExplain[0]?.Extra}`
+  )
+  const [libraryList] = await conn.query(libraryListSql)
+  assert.equal(libraryList.length, 30)
+  assert.equal(libraryList[0].mangaName, 'CI Manga 0001')
+  assert.equal(libraryList[29].mangaName, 'CI Manga 0059')
+  assert.ok(Number(libraryList[0].mangaId) > 0)
+
+  console.log('[mysql-ci] MySQL 8.1 migrations + latest/library index EXPLAIN + result checks passed')
 } finally {
   await conn.end()
 }

@@ -126,6 +126,7 @@ jobs:
           node --check scripts/ci-verify-issue24.mjs
           node --check scripts/ci-verify-issue25.mjs
           node --check scripts/ci-verify-issue26.mjs
+          node --check scripts/ci-verify-issue27.mjs
           for file in docker-compose.yml docker-compose-pgsql.yml; do
             SMANGA_DB_PASSWORD='ci-generated-password' docker compose -f "$file" config --format json > "/tmp/${file}.json"
             python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); p=c["services"]["postgres"]; s=c["services"]["smanga-nodejs"]; assert not p.get("ports"); assert p["environment"]["POSTGRES_PASSWORD"]=="ci-generated-password"; assert s["environment"]["DB_PASSWORD"]=="ci-generated-password"' "/tmp/${file}.json"
@@ -228,6 +229,8 @@ jobs:
             test -f /app/adonis/app/services/pse_cache_service.js
             test -f /app/adonis/app/utils/frontend_assets.js
             test -f /app/adonis/app/utils/http_etag.js
+            test -f /app/adonis/app/utils/http_range.js
+            test -f /app/adonis/app/services/opds_progress_service.js
             test -f /app/adonis/app/utils/database_url.js
             test -f /app/adonis/app/utils/chapter_path.js
             test -f /app/adonis/app/utils/pdf_pages.js
@@ -252,9 +255,11 @@ jobs:
             for provider in mysql pgsql sqlite; do
               test -f "/app/adonis/prisma/$provider/migrations/20261216090000_manga_latest_index/migration.sql"
               test -f "/app/adonis/prisma/$provider/migrations/20261216120000_manga_latest_covering_index/migration.sql"
+              test -f "/app/adonis/prisma/$provider/migrations/20261218090000_manga_library_name_index/migration.sql"
               grep -q "idxMangaLatest" "/app/adonis/prisma/$provider/schema.prisma"
+              grep -q "idxMangaLibraryName" "/app/adonis/prisma/$provider/schema.prisma"
             done
-            echo "manga latest index migrations present for mysql/pgsql/sqlite"
+            echo "manga latest/library index migrations present for mysql/pgsql/sqlite"
           '
 
       - name: Verify RAR and 7z extraction inside image
@@ -328,6 +333,7 @@ jobs:
             -e DB_DATABASE=smanga \
             -e PUID=0 -e PGID=0 \
             -v "$PWD/scripts/ci-verify-opds-etag.mjs:/app/adonis/ci-verify-opds-etag.mjs:ro" \
+            -v "$PWD/scripts/ci-verify-issue27.mjs:/app/adonis/ci-verify-issue27.mjs:ro" \
             "$TAG" >/dev/null
           ok=0
           for i in $(seq 1 60); do
@@ -394,6 +400,14 @@ jobs:
             exit 1
           fi
           echo 'OPDS ETag conditional request OK'
+
+          # Issue #27: PSE 0-based 页码、lastRead 进度同步、HTTP Range 与 libraries 分页。
+          if ! docker exec -w /app/adonis smanga-pg-ci node ci-verify-issue27.mjs; then
+            echo 'Issue #27 OPDS/PSE/Range CI failed; container logs:' >&2
+            docker logs smanga-pg-ci >&2 || true
+            exit 1
+          fi
+          echo 'Issue #27 OPDS/PSE/Range/progress OK'
 
           # Issue #23: 在运行中的容器内执行镜像自带的 HEALTHCHECK 命令，验证 sh 能展开端口。
           HC_CMD=$(docker inspect --format '{{json .Config.Healthcheck.Test}}' smanga-pg-ci | \
