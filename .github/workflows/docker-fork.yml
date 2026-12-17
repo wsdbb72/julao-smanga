@@ -125,6 +125,7 @@ jobs:
           node --check scripts/ci-verify-chapter-order.mjs
           node --check scripts/ci-verify-issue24.mjs
           node --check scripts/ci-verify-issue25.mjs
+          node --check scripts/ci-verify-issue26.mjs
           for file in docker-compose.yml docker-compose-pgsql.yml; do
             SMANGA_DB_PASSWORD='ci-generated-password' docker compose -f "$file" config --format json > "/tmp/${file}.json"
             python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); p=c["services"]["postgres"]; s=c["services"]["smanga-nodejs"]; assert not p.get("ports"); assert p["environment"]["POSTGRES_PASSWORD"]=="ci-generated-password"; assert s["environment"]["DB_PASSWORD"]=="ci-generated-password"' "/tmp/${file}.json"
@@ -219,6 +220,7 @@ jobs:
             test -f /app/adonis/app/utils/chapter_number.js
             test -f /app/adonis/app/utils/chapter_order.js
             test -f /app/adonis/app/utils/chapter_meta.js
+            test -f /app/adonis/app/utils/varchar.js
             test -f /app/adonis/app/utils/manga_number.js
             test -f /app/adonis/app/utils/streaming_zip.js
             test -f /app/adonis/app/utils/startup_timing.js
@@ -302,6 +304,15 @@ jobs:
             -v "$PWD/scripts/ci-verify-issue25.mjs:/app/adonis/ci-verify-issue25.mjs:ro" \
             --entrypoint node \
             "$TAG" /app/adonis/ci-verify-issue25.mjs
+
+      - name: Verify Issue #26 chapter varchar limits and name dedup inside image
+        run: |
+          set -euo pipefail
+          TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
+          docker run --rm \
+            -v "$PWD/scripts/ci-verify-issue26.mjs:/app/adonis/ci-verify-issue26.mjs:ro" \
+            --entrypoint node \
+            "$TAG" /app/adonis/ci-verify-issue26.mjs
 
       - name: Test PostgreSQL special-character password startup
         run: |

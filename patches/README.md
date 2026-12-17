@@ -34,6 +34,7 @@
 | `0024-chapter-number-natural-order.patch` | Issue #22 | 新增章节数值/自然排序工具与单测：`chapterNumber` 按数值优先（兼容 `00042.5`、`051-100 段01` 等），非数字/空值排最后；覆盖 OPDS 章节列表、latest/继续阅读、分享分析、`/api/chapter` 分页/首章、章节搜索、章节收藏及 P2P 章节清单，修复 varchar 字典序 `1,10,100,101,11` 乱序 |
 | `0025-scan-queue-compress-reliability.patch` | Issue #24 | 队列 Serializable 事务统一 60s timeout + P2034 重试；`createRun → addTask` 异常/重复时收敛为 failed 并新增 scanRun 僵死回收；`taskScanPath`/`taskScanManga` 60min、`finalizeScanRun` 子任务空闲 10min + 总 2h deadline 并改为失败收敛而非抛错；批量入队/批量插章节；僵尸 `queue_worker`、`compress compressing` 与目录回收；`chapter-images` 无活跃压缩任务时自动重建任务；`picNum` 支持目录图片与 PDF 页数（`pdfinfo` + 轻量解析）及 rescan 漂移校正；按 `(mangaId, normalized chapterPath)` 去重并记录历史重复 |
 | `0026-scan-meta-chapters-guard.patch` | Issue #25 | `.smanga/meta.json` 的 `chapters` 为数字/字符串/对象时不再调用 `findIndex`，`ScanMangaJob.chapter_index` 回退到章节名解析；扫描与刷新元数据循环跳过损坏章节项并保留原始数组索引；新增 `chapters: 1285` 与异常数组项回归单测 |
+| `0027-scan-chapter-varchar-name-dedup.patch` | Issue #26 | `chapter_subtitle` 及章节入库的 varchar(191) 字段统一按 Unicode 码点截断；`buildChapterSyncPlan` 在路径去重外增加大小写/空白/全半角/重音不敏感的同名去重，跳过与既有章节同名的新路径并保护旧行不被误删，同批同名优先目录/归档/大体积非陪伴图；扫描警告写入报告项，唯一键失败日志附带 Prisma 错误码与约束名 |
 
 `Dockerfile` 会在镜像构建阶段逐条执行 `git apply --check` 和 `git apply`。任意补丁校验或
 应用失败都会让 `docker build` 立即失败，不会继续生成“看起来打了补丁”的镜像。如果设置了
@@ -52,5 +53,5 @@
 ## 隐私/许可证说明
 
 `.gitignore` 已加入 `patches/*.patch`，避免以后无意提交更多后端补丁。当前已跟踪的
-`0001`–`0026` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
+`0001`–`0027` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
 请先移除这些补丁并改用 `SMANGA_ADONIS_APPLY_PATCH=false` 或私有后端仓。
