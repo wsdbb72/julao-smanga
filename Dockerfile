@@ -75,6 +75,7 @@ RUN apk add --no-cache \
         tzdata \
         jq \
         s6-overlay \
+        poppler-utils \
         7zip
 
 ARG SMANGA_DB_CLIENT=mysql

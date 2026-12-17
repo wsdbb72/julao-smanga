@@ -32,6 +32,7 @@
 | `0022-startup-timing.patch` | Issue #17 | 新增启动分段计时：`bin/server.ts` 记录 ESM/Adonis 生命周期、start/env、HTTP 监听与 ready；`start/routes.ts`、`start/kernel.ts` 记录路由与 preload；每段输出 `[startup] stage=... delta=...ms total=...ms` |
 | `0023-opds-streaming-count-cache-tag-search.patch` | Issue #16 / #18 / #19 | 新增流式 ZIP 写入器（STORE + Data Descriptor，目录章节 CBZ 边读边写）；新增短 TTL 计数缓存（媒体库/漫画数/收藏/OPDS 计数，收藏变更主动失效）；OPDS 搜索增加漫画标签条件并保留精确分页总数 |
 | `0024-chapter-number-natural-order.patch` | Issue #22 | 新增章节数值/自然排序工具与单测：`chapterNumber` 按数值优先（兼容 `00042.5`、`051-100 段01` 等），非数字/空值排最后；覆盖 OPDS 章节列表、latest/继续阅读、分享分析、`/api/chapter` 分页/首章、章节搜索、章节收藏及 P2P 章节清单，修复 varchar 字典序 `1,10,100,101,11` 乱序 |
+| `0025-scan-queue-compress-reliability.patch` | Issue #24 | 队列 Serializable 事务统一 60s timeout + P2034 重试；`createRun → addTask` 异常/重复时收敛为 failed 并新增 scanRun 僵死回收；`taskScanPath`/`taskScanManga` 60min、`finalizeScanRun` 子任务空闲 10min + 总 2h deadline 并改为失败收敛而非抛错；批量入队/批量插章节；僵尸 `queue_worker`、`compress compressing` 与目录回收；`chapter-images` 无活跃压缩任务时自动重建任务；`picNum` 支持目录图片与 PDF 页数（`pdfinfo` + 轻量解析）及 rescan 漂移校正；按 `(mangaId, normalized chapterPath)` 去重并记录历史重复 |
 
 `Dockerfile` 会在镜像构建阶段逐条执行 `git apply --check` 和 `git apply`。任意补丁校验或
 应用失败都会让 `docker build` 立即失败，不会继续生成“看起来打了补丁”的镜像。如果设置了
@@ -50,5 +51,5 @@
 ## 隐私/许可证说明
 
 `.gitignore` 已加入 `patches/*.patch`，避免以后无意提交更多后端补丁。当前已跟踪的
-`0001`–`0024` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
+`0001`–`0025` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
 请先移除这些补丁并改用 `SMANGA_ADONIS_APPLY_PATCH=false` 或私有后端仓。
