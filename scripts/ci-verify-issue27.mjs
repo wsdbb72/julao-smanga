@@ -308,8 +308,8 @@ try {
   // ---- B. lastRead 在 manga feed / chapter entry 渲染 ----
   const mangaFeed = await requestText(`/api/opds/manga/${readingManga.mangaId}`, { auth })
   expectStatus(mangaFeed, 200, 'manga feed')
-  assert.include(mangaFeed.text, 'pse:count="3"')
-  assert.include(mangaFeed.text, 'pse:count="2"')
+  assert.ok(mangaFeed.text.includes('pse:count="3"'))
+  assert.ok(mangaFeed.text.includes('pse:count="2"'))
   assert.equal(
     (mangaFeed.text.match(/pse:lastRead="3"/g) || []).length,
     1,
@@ -324,13 +324,13 @@ try {
 
   const entryA = await requestText(`/api/opds/chapter/${chapterA.chapterId}`, { auth })
   expectStatus(entryA, 200, 'chapter A entry')
-  assert.include(entryA.text, 'pse:lastRead="3"')
-  assert.include(entryA.text, `/opds/manga/${readingManga.mangaId}/cover`)
+  assert.ok(entryA.text.includes('pse:lastRead="3"'))
+  assert.ok(entryA.text.includes(`/opds/manga/${readingManga.mangaId}/cover`))
 
   const entryB = await requestText(`/api/opds/chapter/${chapterB.chapterId}`, { auth })
   expectStatus(entryB, 200, 'chapter B entry')
-  assert.notInclude(entryB.text, 'pse:lastRead=', 'chapter without progress must not carry lastRead')
-  assert.include(entryB.text, `/opds/chapter/${chapterB.chapterId}/cover`)
+  assert.ok(!entryB.text.includes('pse:lastRead='), 'chapter without progress must not carry lastRead')
+  assert.ok(entryB.text.includes(`/opds/chapter/${chapterB.chapterId}/cover`))
 
   // ---- A 边界：page >= N → 404；负数/小数/非数字 → 400；HEAD 不写进度 ----
   expectStatus(
@@ -652,8 +652,8 @@ try {
   const libPage1 = await requestText(`/api/opds/libraries/${libMedia.mediaId}`, { auth })
   const libPage1Ms = performance.now() - libStart
   expectStatus(libPage1, 200, 'libraries page 1')
-  assert.include(libPage1.text, '<opensearch:totalResults>35</opensearch:totalResults>')
-  assert.include(libPage1.text, '<opensearch:startIndex>1</opensearch:startIndex>')
+  assert.ok(libPage1.text.includes('<opensearch:totalResults>35</opensearch:totalResults>'))
+  assert.ok(libPage1.text.includes('<opensearch:startIndex>1</opensearch:startIndex>'))
   const libTitles1 = entryTitles(libPage1.text)
   assert.equal(libTitles1.length, 30)
   assert.equal(libTitles1[0], 'ci27lib001')
@@ -665,8 +665,8 @@ try {
   const libPage2 = await requestText(`/api/opds/libraries/${libMedia.mediaId}?page=2`, { auth })
   const libPage2Ms = performance.now() - libStart2
   expectStatus(libPage2, 200, 'libraries page 2')
-  assert.include(libPage2.text, '<opensearch:totalResults>35</opensearch:totalResults>')
-  assert.include(libPage2.text, '<opensearch:startIndex>31</opensearch:startIndex>')
+  assert.ok(libPage2.text.includes('<opensearch:totalResults>35</opensearch:totalResults>'))
+  assert.ok(libPage2.text.includes('<opensearch:startIndex>31</opensearch:startIndex>'))
   const libTitles2 = entryTitles(libPage2.text)
   assert.deepEqual(libTitles2, ['ci27lib031', 'ci27lib032', 'ci27lib033', 'ci27lib034', 'ci27lib035'])
   assert.ok(libPage1Ms < 5000, `libraries page 1 took ${libPage1Ms.toFixed(1)}ms`)
