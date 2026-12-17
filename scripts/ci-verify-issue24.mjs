@@ -4,7 +4,7 @@
  * 这些模块都是纯函数，不依赖数据库，适合在 docker run --entrypoint node 下自检。
  */
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import zlib from 'node:zlib'
 import { normalizeChapterPathKey } from './app/utils/chapter_path.js'
 import { buildChapterSyncPlan } from './app/services/scan/scan_chapter_plan.js'
@@ -51,15 +51,9 @@ const objectStream = Buffer.concat([
 ])
 assert.equal(extractPdfPageCountFromBuffer(objectStream), 3, 'compressed ObjStm page count must work')
 
-let pdfinfoOutput = ''
-try {
-  pdfinfoOutput = execFileSync('pdfinfo', ['-v'], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-} catch (error) {
-  pdfinfoOutput = `${error.stdout || ''}${error.stderr || ''}`
-}
-assert.match(pdfinfoOutput, /pdfinfo version/i, 'poppler-utils (pdfinfo) must be installed in the image')
+const pdfinfo = spawnSync('pdfinfo', ['-v'], { encoding: 'utf8' })
+assert.equal(pdfinfo.error, undefined, 'poppler-utils (pdfinfo) must be installed in the image')
+const pdfinfoOutput = `${pdfinfo.stdout || ''}${pdfinfo.stderr || ''}`
+assert.match(pdfinfoOutput, /pdfinfo version/i, 'pdfinfo -v must report its version')
 
 console.log('[issue24-ci] chapter dedup plan, PDF page parser and pdfinfo OK')
