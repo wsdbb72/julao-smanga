@@ -206,26 +206,42 @@ try {
   assert.ok(!viewerList.some((row) => row.mangaName === 'CI Manga 4999'))
   assert.equal(Number(viewerCount.total), 2500)
 
-  // Issue #27: /opds/libraries/:mediaId 窄列排序分页（标量 pathId 过滤 + idxMangaLibraryName）。
+  // Issue #27: /opds/libraries/:mediaId 窄列排序分页（按当前 mediaId 取活跃 pathId +
+  // MySQL 显式 FORCE INDEX(idxMangaLibraryName)，保证顺序扫描且无 filesort）。
   const libraryListSql = `SELECT m.\`mangaId\` AS \`mangaId\`, m.\`mangaName\` AS \`mangaName\`
-    FROM \`manga\` AS m
+    FROM \`manga\` AS m FORCE INDEX (\`idxMangaLibraryName\`)
     WHERE m.\`mediaId\` = ${media1.insertId}
       AND m.\`deleteFlag\` = 0
-      AND m.\`pathId\` IN (${adminPaths.join(',')})
+      AND m.\`pathId\` IN (${path1.insertId})
     ORDER BY m.\`mangaName\` ASC, m.\`mangaId\` ASC
     LIMIT 30 OFFSET 0`
   const [libraryExplain] = await conn.query(`EXPLAIN ${libraryListSql}`)
-  console.log('[mysql-ci] library EXPLAIN:', JSON.stringify(libraryExplain))
+  console.log('[mysql-ci] library list EXPLAIN:', JSON.stringify(libraryExplain))
   assert.equal(String(libraryExplain[0]?.key || '').toLowerCase(), 'idxmangalibraryname')
   assert.ok(
     !/filesort|temporary/i.test(libraryExplain[0]?.Extra || ''),
-    `library Extra=${libraryExplain[0]?.Extra}`
+    `library list Extra=${libraryExplain[0]?.Extra}`
   )
   const [libraryList] = await conn.query(libraryListSql)
   assert.equal(libraryList.length, 30)
-  assert.equal(libraryList[0].mangaName, 'CI Manga 0001')
-  assert.equal(libraryList[29].mangaName, 'CI Manga 0059')
+  assert.equal(libraryList[0].mangaName, 'CI Manga 0002')
+  assert.equal(libraryList[29].mangaName, 'CI Manga 0060')
   assert.ok(Number(libraryList[0].mangaId) > 0)
+
+  const libraryCountSql = `SELECT COUNT(*) AS \`total\`
+    FROM \`manga\` AS m FORCE INDEX (\`idxMangaLibraryName\`)
+    WHERE m.\`mediaId\` = ${media1.insertId}
+      AND m.\`deleteFlag\` = 0
+      AND m.\`pathId\` IN (${path1.insertId})`
+  const [libraryCountExplain] = await conn.query(`EXPLAIN ${libraryCountSql}`)
+  console.log('[mysql-ci] library count EXPLAIN:', JSON.stringify(libraryCountExplain))
+  assert.equal(String(libraryCountExplain[0]?.key || '').toLowerCase(), 'idxmangalibraryname')
+  assert.ok(
+    !/filesort|temporary/i.test(libraryCountExplain[0]?.Extra || ''),
+    `library count Extra=${libraryCountExplain[0]?.Extra}`
+  )
+  const [[libraryCount]] = await conn.query(libraryCountSql)
+  assert.equal(Number(libraryCount.total), 2500)
 
   console.log('[mysql-ci] MySQL 8.1 migrations + latest/library index EXPLAIN + result checks passed')
 } finally {

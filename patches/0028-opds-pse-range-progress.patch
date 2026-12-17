@@ -1,5 +1,5 @@
 diff --git a/app/controllers/opds_controller.ts b/app/controllers/opds_controller.ts
-index 5e66b5a..b65ec48 100644
+index 5e66b5a..67401a0 100644
 --- a/app/controllers/opds_controller.ts
 +++ b/app/controllers/opds_controller.ts
 @@ -18,6 +18,7 @@ import prisma from '#start/prisma'
@@ -56,7 +56,7 @@ index 5e66b5a..b65ec48 100644
  /**
   * 统一发送 Atom XML 响应（Issue #13：ETag + 条件请求）。
   *
-@@ -650,20 +675,40 @@ export default class OpdsController {
+@@ -650,20 +675,84 @@ export default class OpdsController {
      const page = positive_page(request.input('page', 1))
      const skip = (page - 1) * ps
  
@@ -64,30 +64,83 @@ index 5e66b5a..b65ec48 100644
 -    // 少一次 media 关联 join；计数使用短 TTL 缓存（Issue #18）。
 -    const where = { mediaId, deleteFlag: 0, path: { deleteFlag: 0 } }
 -    const [list, count] = await Promise.all([
-+    // Issue #27: path 表很小，直接取活跃 pathId 用标量 IN 过滤，避免 relation JOIN/EXISTS。
+-      prisma.manga.findMany({
+-        where,
+-        skip,
+-        take: ps,
+-        orderBy: { mangaName: 'asc' },
+-      }),
+-      cached_count(`opds:library:${mediaId}:mangas`, () => prisma.manga.count({ where }), {
+-        scope: prisma,
+-      }),
+-    ])
++    // Issue #27: 只取当前媒体库的活跃 pathId，用标量 IN 过滤，避免 relation JOIN/EXISTS，
++    // 也避免把其它媒体库的 pathId 带入查询。
 +    // 列表分两段查：先只取 mangaId 做窄行排序分页，再按 id 批量取完整行，避免把
 +    // describe 等大字段带进 filesort；计数仍走短 TTL 缓存（Issue #18）。
 +    const pathRows = await prisma.path.findMany({
-+      where: { deleteFlag: 0 },
++      where: { deleteFlag: 0, mediaId },
 +      select: { pathId: true },
 +    })
 +    const activePathIds = pathRows
 +      .map((row: any) => Number(row.pathId))
 +      .filter((id: number) => Number.isSafeInteger(id) && id > 0)
 +    const where = { mediaId, deleteFlag: 0, pathId: { in: activePathIds } }
-+    const [idRows, count] = await Promise.all([
-       prisma.manga.findMany({
-         where,
-+        select: { mangaId: true },
-         skip,
-         take: ps,
--        orderBy: { mangaName: 'asc' },
-+        orderBy: [{ mangaName: 'asc' }, { mangaId: 'asc' }],
-       }),
-       cached_count(`opds:library:${mediaId}:mangas`, () => prisma.manga.count({ where }), {
-         scope: prisma,
-       }),
-     ])
++    const client = String((get_config() as any)?.sql?.client || '').toLowerCase()
++    const isMysql = client === 'mysql' || client === 'mariadb'
++
++    let idRows: Array<{ mangaId: number | bigint }> = []
++    let count = 0
++
++    if (!activePathIds.length) {
++      // 没有活跃 path 时结果必为空，跳过数据库查询。
++    } else if (isMysql) {
++      // MySQL 在 pathId IN (...) 下可能误选 idxMangaLatest 并 filesort；显式走
++      // idxMangaLibraryName 顺序扫描 (mediaId, deleteFlag, mangaName, mangaId)，
++      // 在索引内过滤 pathId 并 LIMIT 提前终止。
++      const [mysqlIds, mysqlCount] = await Promise.all([
++        prisma.$queryRaw<Array<{ mangaId: number | bigint }>>(Prisma.sql`
++          SELECT m.\`mangaId\` AS \`mangaId\`
++          FROM \`manga\` AS m FORCE INDEX (\`idxMangaLibraryName\`)
++          WHERE m.\`mediaId\` = ${mediaId}
++            AND m.\`deleteFlag\` = 0
++            AND m.\`pathId\` IN (${Prisma.join(activePathIds)})
++          ORDER BY m.\`mangaName\` ASC, m.\`mangaId\` ASC
++          LIMIT ${ps} OFFSET ${skip}
++        `),
++        cached_count(
++          `opds:library:${mediaId}:mangas`,
++          async () => {
++            const rows = await prisma.$queryRaw<Array<{ total: number | bigint }>>(Prisma.sql`
++              SELECT COUNT(*) AS \`total\`
++              FROM \`manga\` AS m FORCE INDEX (\`idxMangaLibraryName\`)
++              WHERE m.\`mediaId\` = ${mediaId}
++                AND m.\`deleteFlag\` = 0
++                AND m.\`pathId\` IN (${Prisma.join(activePathIds)})
++            `)
++            return Number(rows[0]?.total ?? 0)
++          },
++          { scope: prisma }
++        ),
++      ])
++      idRows = mysqlIds
++      count = mysqlCount
++    } else {
++      const [prismaIds, prismaCount] = await Promise.all([
++        prisma.manga.findMany({
++          where,
++          select: { mangaId: true },
++          skip,
++          take: ps,
++          orderBy: [{ mangaName: 'asc' }, { mangaId: 'asc' }],
++        }),
++        cached_count(`opds:library:${mediaId}:mangas`, () => prisma.manga.count({ where }), {
++          scope: prisma,
++        }),
++      ])
++      idRows = prismaIds
++      count = prismaCount
++    }
 +    const ids = idRows
 +      .map((row: any) => Number(row.mangaId))
 +      .filter((id: number) => Number.isSafeInteger(id) && id > 0)
@@ -102,7 +155,7 @@ index 5e66b5a..b65ec48 100644
  
      const entries: OpdsEntry[] = list.map((m: any) => {
        const links: OpdsLink[] = [
-@@ -765,27 +810,44 @@ export default class OpdsController {
+@@ -765,27 +854,44 @@ export default class OpdsController {
      const skip = (page - 1) * ps
  
      const where = { mangaId, ...activeChapter }
@@ -164,7 +217,7 @@ index 5e66b5a..b65ec48 100644
      const entries: OpdsEntry[] = list.map((c: any) => {
        const downloadType = download_mime_for_chapter(c)
        const links: OpdsLink[] = [
-@@ -809,6 +871,7 @@ export default class OpdsController {
+@@ -809,6 +915,7 @@ export default class OpdsController {
            type: 'image/jpeg',
          }
          if (typeof c.picNum === 'number' && c.picNum > 0) pseLink.pseCount = c.picNum
@@ -172,7 +225,7 @@ index 5e66b5a..b65ec48 100644
          links.push(pseLink)
        }
        if (c.chapterCover || manga.mangaCover) {
-@@ -904,6 +967,22 @@ export default class OpdsController {
+@@ -904,6 +1011,22 @@ export default class OpdsController {
        return response.status(403).send('Forbidden')
      }
  
@@ -195,7 +248,7 @@ index 5e66b5a..b65ec48 100644
      const links: OpdsLink[] = [
        {
          rel: 'http://opds-spec.org/acquisition',
-@@ -921,13 +1000,18 @@ export default class OpdsController {
+@@ -921,13 +1044,18 @@ export default class OpdsController {
        if (typeof chapter.picNum === 'number' && chapter.picNum > 0) {
          pseLink.pseCount = chapter.picNum
        }
@@ -217,7 +270,7 @@ index 5e66b5a..b65ec48 100644
        })
      }
  
-@@ -946,6 +1030,61 @@ export default class OpdsController {
+@@ -946,6 +1074,61 @@ export default class OpdsController {
    // 二进制资源接口: 下载/封面
    // --------------------------------------------------------------------------
  
@@ -279,7 +332,7 @@ index 5e66b5a..b65ec48 100644
    /** 下载章节文件 */
    public async chapter_download({ request, response, params }: HttpContext) {
      const user = (request as any).user
-@@ -964,18 +1103,17 @@ export default class OpdsController {
+@@ -964,18 +1147,17 @@ export default class OpdsController {
  
      // 目录型章节: 临时打包成 CBZ (Comic Book Zip) 返回
      if (stat.isDirectory()) {
@@ -306,7 +359,7 @@ index 5e66b5a..b65ec48 100644
    }
  
    /**
-@@ -984,6 +1122,7 @@ export default class OpdsController {
+@@ -984,6 +1166,7 @@ export default class OpdsController {
     * 不再把整个章节一次性放进内存。图片本身已压缩，ZIP 条目采用 STORE。
     */
    private async stream_directory_as_cbz(
@@ -314,7 +367,7 @@ index 5e66b5a..b65ec48 100644
      response: any,
      chapter: any,
      chapterPath: string,
-@@ -1012,12 +1151,53 @@ export default class OpdsController {
+@@ -1012,12 +1195,53 @@ export default class OpdsController {
        '_'
      )
      const fileName = `${safeName}.cbz`
@@ -368,7 +421,7 @@ index 5e66b5a..b65ec48 100644
      response.stream(create_streaming_zip_stream(prepared))
      return response
    }
-@@ -1034,7 +1214,7 @@ export default class OpdsController {
+@@ -1034,7 +1258,7 @@ export default class OpdsController {
        return response.status(403).send('Forbidden')
      }
      const files = await resolveLibraryFileRecord(manga)
@@ -377,7 +430,7 @@ index 5e66b5a..b65ec48 100644
    }
  
    /** 章节封面 */
-@@ -1049,10 +1229,15 @@ export default class OpdsController {
+@@ -1049,10 +1273,15 @@ export default class OpdsController {
        return response.status(403).send('Forbidden')
      }
      const files = await resolveLibraryFileRecord(chapter)
@@ -395,7 +448,7 @@ index 5e66b5a..b65ec48 100644
      if (!file) return response.status(404).send('image not found')
      const resolved = await resolveRealFile(file)
      if (
-@@ -1062,12 +1247,16 @@ export default class OpdsController {
+@@ -1062,12 +1291,16 @@ export default class OpdsController {
      ) {
        return response.status(404).send('image not found')
      }
@@ -418,7 +471,7 @@ index 5e66b5a..b65ec48 100644
    }
  
    // --------------------------------------------------------------------------
-@@ -1076,7 +1265,8 @@ export default class OpdsController {
+@@ -1076,7 +1309,8 @@ export default class OpdsController {
    // 规范: https://vaemendis.net/opds-pse/
    //   - 命名空间: http://vaemendis.net/opds-pse/ns
    //   - rel:     http://vaemendis.net/opds-pse/stream
@@ -428,7 +481,7 @@ index 5e66b5a..b65ec48 100644
    //
    // 支持章节类型:
    //   - img/image 目录型: 共用章节图片缓存枚举
-@@ -1087,24 +1277,22 @@ export default class OpdsController {
+@@ -1087,24 +1321,22 @@ export default class OpdsController {
    /**
     * PSE 流式翻页接口:
     *   GET /opds/chapter/:chapterId/page/:page?width=<n>
@@ -460,7 +513,7 @@ index 5e66b5a..b65ec48 100644
      })
      if (!located.ok) return response.status(located.status).send(located.message)
  
-@@ -1112,15 +1300,36 @@ export default class OpdsController {
+@@ -1112,15 +1344,36 @@ export default class OpdsController {
      if (!target) return response.status(404).send('image missing')
      const imgPath = target.realPath
  
@@ -502,7 +555,7 @@ index 5e66b5a..b65ec48 100644
      }
  
      // 可选按 width 缩图 (PSE maxWidth 语义: 不放大, 仅等比缩小)
-@@ -1131,10 +1340,13 @@ export default class OpdsController {
+@@ -1131,10 +1384,13 @@ export default class OpdsController {
  
      if (!wantResize) {
        const fileType = image_mime(imgPath)
@@ -520,7 +573,7 @@ index 5e66b5a..b65ec48 100644
      }
  
      // Issue #12: 按 (chapterId, page, width, 源文件版本) 指纹化磁盘缓存缩图；
-@@ -1142,7 +1354,8 @@ export default class OpdsController {
+@@ -1142,7 +1398,8 @@ export default class OpdsController {
      try {
        const thumbnail = await getPseThumbnail({
          chapterId,
@@ -530,7 +583,7 @@ index 5e66b5a..b65ec48 100644
          width: targetWidth,
          sourcePath: imgPath,
          sourceStat: target.stat,
-@@ -1161,9 +1374,12 @@ export default class OpdsController {
+@@ -1161,9 +1418,12 @@ export default class OpdsController {
  
      response.header('X-PSE-Cache', 'bypass')
      const fileType = image_mime(imgPath)
