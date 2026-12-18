@@ -10,7 +10,7 @@ RUN apk add --no-cache git python3 patch
 # 本仓库仅公开 GPLv2 主仓代码，不重新分发后端源码；镜像构建时从上游拉取固定 commit。
 # 如果拥有合法授权并准备了自己的后端补丁，可放入 patches/*.patch 自动应用。
 ARG SMANGA_ADONIS_REPO=https://github.com/lkw199711/smanga-adonis.git
-ARG SMANGA_ADONIS_COMMIT=a51be3ee83751caaaf964c9a5f07e1fcb3ad994b
+ARG SMANGA_ADONIS_COMMIT=872d9a8205b5d68f589fe776ce2bdafcabde7d88
 ARG SMANGA_ADONIS_APPLY_PATCH=true
 COPY ./patches /tmp/smanga-patches
 RUN git clone "$SMANGA_ADONIS_REPO" /smanga-adonis \
