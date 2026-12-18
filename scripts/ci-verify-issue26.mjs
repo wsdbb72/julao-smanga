@@ -14,10 +14,10 @@ const toStored = (item) => item.chapterPath
 
 // Issue #33: chapter.subTitle 搜索键扩到 768，不再按 191 截断；
 // 章节名 chapterName 因 oname 唯一索引仍保持 191 上限（见下方 base）。
-const widenedSubtitle = chapterSubtitle('長'.repeat(103))
-assert.isAbove(Array.from(widenedSubtitle).length, 191)
-assert.isAtMost(Array.from(widenedSubtitle).length, 768)
-assert.isAtMost(Array.from(chapterSubtitle('第'.repeat(275))).length, 768)
+const widenedSubtitle = Array.from(chapterSubtitle('長'.repeat(103))).length
+assert.ok(widenedSubtitle > 191, `expected >191, got ${widenedSubtitle}`)
+assert.ok(widenedSubtitle <= 768, `expected <=768, got ${widenedSubtitle}`)
+assert.ok(Array.from(chapterSubtitle('第'.repeat(275))).length <= 768)
 assert.equal(chapterSubtitle('', '章'.repeat(250)).length, 250)
 assert.equal(truncate_varchar('😀'.repeat(200)), '😀'.repeat(191))
 assert.equal(normalize_chapter_name_key('  ＡＢＣ 10  '), 'abc 10')
