@@ -40,6 +40,7 @@
 | `0030-large-archive-nested-scan-fix.patch` | Issue #29 / #30 | 移除 AdmZip 整文件读取，`unzip.ts` 全部改为 `unzipper.Open.file` 分段读取中央目录并按条目流式解压（支持 >2GiB ZIP/CBZ/EPUB，`count_zip_images` 改异步、封面/ComicInfo 失败安全降级、zip-slip/symlink 防护）；定向扫描遇同名双层嵌套目录（`A/A/*.jpg`）时按同名子目录识别章节、auto 保留低分 exact-target 候选、模板不匹配时回退并按 DB 已有内/外层路径 reconcile 复用（幂等重扫不删旧章节）；新增 >2GiB 稀疏 ZIP 与 #30 fixture 单测 |
 | `0031-long-path-columns.patch` | Issue #31 | 路径列扩容：MySQL `chapter.chapterPath`/`chapterCover`、`compress.compressPath`/`chapterPath`、`history.chapterPath`、`manga.parentPath`/`mangaCover` → VARCHAR(768)，`manga.mangaPath` → VARCHAR(512)（兼容 `uniqueMangaPath` 索引长度）+ 三套迁移；扫描不再对 `chapterPath`/`mangaPath`/封面路径静默 `truncate_varchar`，超限时抛出明确错误；`chapterName` 因 `oname` 唯一索引仍保持 191 截断；新增长路径单测与镜像/MySQL 自检 |
 | `0032-opds-chapter-mime.patch` | Issue #32 | `opds_controller.manga_chapters` 章节列表 `select` 补回 `chapterPath`；`download_mime_for_chapter` 将 `zip/cbz` 统一映射为 `application/vnd.comicbook+zip`、`rar/cbr` 为 `application/vnd.comicbook-rar`（目录型章节继续 CBZ、PDF 继续 PDF），修复可达漫画等客户端因 zip 章节 acquisition MIME 退化为 `application/octet-stream` 而显示空章节列表 |
+| `0033-search-or-subtitle-widen.patch` | Issue #33 | 搜索多字段 OR：`/search-mangas`、`/manga` keyWord 匹配 `mangaName/title/subTitle`；`/search-chapters`、`/chapter` keyWord 匹配 `chapterName/subTitle`；`manga.subTitle`/`chapter.subTitle` 由 VARCHAR(191)→VARCHAR(768)（三套迁移 `20261219030000_widen_search_subtitle`）；`scan_manga_job` 新建按 768 生成简繁搜索键、已有漫画 `subTitle` 缺失当前名时追加合并（保留旧别名）；新增搜索条件/合并单测与镜像/MySQL 自检 |
 
 `Dockerfile` 会在镜像构建阶段逐条执行 `git apply --check` 和 `git apply`。任意补丁校验或
 应用失败都会让 `docker build` 立即失败，不会继续生成“看起来打了补丁”的镜像。如果设置了
@@ -58,5 +59,5 @@
 ## 隐私/许可证说明
 
 `.gitignore` 已加入 `patches/*.patch`，避免以后无意提交更多后端补丁。当前已跟踪的
-`0001`–`0032` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
+`0001`–`0033` 是为本次自用构建显式加入的；如果要把本仓库作为不含后端衍生代码的公开镜像，
 请先移除这些补丁并改用 `SMANGA_ADONIS_APPLY_PATCH=false` 或私有后端仓。

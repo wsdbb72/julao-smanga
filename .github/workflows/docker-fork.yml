@@ -132,6 +132,8 @@ jobs:
           node --check scripts/ci-verify-issue30.mjs
           node --check scripts/ci-verify-issue31.mjs
           node --check scripts/ci-verify-mysql-issue31.mjs
+          node --check scripts/ci-verify-issue33.mjs
+          node --check scripts/ci-verify-mysql-issue33.mjs
           node --check scripts/ci-verify-mysql-issue28.mjs
           for file in docker-compose.yml docker-compose-pgsql.yml; do
             SMANGA_DB_PASSWORD='ci-generated-password' docker compose -f "$file" config --format json > "/tmp/${file}.json"
@@ -265,6 +267,7 @@ jobs:
               test -f "/app/adonis/prisma/$provider/migrations/20261216120000_manga_latest_covering_index/migration.sql"
               test -f "/app/adonis/prisma/$provider/migrations/20261218090000_manga_library_name_index/migration.sql"
               test -f "/app/adonis/prisma/$provider/migrations/20261218160000_long_path_columns/migration.sql"
+              test -f "/app/adonis/prisma/$provider/migrations/20261219030000_widen_search_subtitle/migration.sql"
               grep -q "idxMangaLatest" "/app/adonis/prisma/$provider/schema.prisma"
               grep -q "idxMangaLibraryName" "/app/adonis/prisma/$provider/schema.prisma"
             done
@@ -363,6 +366,15 @@ jobs:
             -v "$PWD/scripts/ci-verify-issue31.mjs:/app/adonis/ci-verify-issue31.mjs:ro" \
             --entrypoint node \
             "$TAG" /app/adonis/ci-verify-issue31.mjs
+
+      - name: Verify Issue #33 search OR and subtitle widening inside image
+        run: |
+          set -euo pipefail
+          TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
+          docker run --rm \
+            -v "$PWD/scripts/ci-verify-issue33.mjs:/app/adonis/ci-verify-issue33.mjs:ro" \
+            --entrypoint node \
+            "$TAG" /app/adonis/ci-verify-issue33.mjs
 
       - name: Test PostgreSQL special-character password startup
         run: |
@@ -487,6 +499,21 @@ jobs:
             --entrypoint node \
             "$TAG" /app/adonis/ci-verify-mysql-issue31.mjs
           echo 'MySQL long path columns migration OK'
+
+      - name: Test MySQL subtitle widening migration (Issue #33)
+        run: |
+          set -euo pipefail
+          TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
+          docker run --rm --network host \
+            -e MYSQL_HOST=127.0.0.1 \
+            -e MYSQL_PORT=33069 \
+            -e MYSQL_USER=smanga \
+            -e MYSQL_PASSWORD='ci-generated-password' \
+            -e MYSQL_DATABASE=smanga \
+            -v "$PWD/scripts/ci-verify-mysql-issue33.mjs:/app/adonis/ci-verify-mysql-issue33.mjs:ro" \
+            --entrypoint node \
+            "$TAG" /app/adonis/ci-verify-mysql-issue33.mjs
+          echo 'MySQL subtitle widening migration OK'
 
       - name: Test MySQL migration, opds/latest index plan and oname collation recovery
         run: |
