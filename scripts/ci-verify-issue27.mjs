@@ -322,6 +322,36 @@ try {
   )
   assert.match(mangaFeed.text, /pse:lastReadDate="20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"/)
 
+  // Issue #32: 章节 feed 的 acquisition MIME 必须按真实章节类型/路径给出，不能退化为 octet-stream
+  // （控制层 select 缺少 chapterPath 时 zip/pdf 章节会让可达漫画等客户端判定章节不可读而显示为空）。
+  const entryFor = (chapterId) => {
+    const match = mangaFeed.text.match(
+      new RegExp(`<entry>[\\s\\S]*?/opds/chapter/${chapterId}</id>[\\s\\S]*?</entry>`)
+    )
+    assert.ok(match, `manga feed entry for chapter ${chapterId}`)
+    return match[0]
+  }
+  const zipFeedEntry = entryFor(chapterZip.chapterId)
+  assert.ok(
+    zipFeedEntry.includes(
+      `/opds/chapter/${chapterZip.chapterId}/download" type="application/vnd.comicbook+zip"`
+    ),
+    'zip chapter download link must be application/vnd.comicbook+zip'
+  )
+  assert.ok(zipFeedEntry.includes('http://vaemendis.net/opds-pse/stream'))
+  assert.ok(
+    !mangaFeed.text.includes('type="application/octet-stream"'),
+    'manga feed must not downgrade readable chapters to application/octet-stream'
+  )
+  const pdfFeedEntry = entryFor(chapterPdf.chapterId)
+  assert.ok(
+    pdfFeedEntry.includes(
+      `/opds/chapter/${chapterPdf.chapterId}/download" type="application/pdf"`
+    ),
+    'pdf chapter download link must be application/pdf'
+  )
+  assert.ok(entryFor(chapterA.chapterId).includes('type="application/vnd.comicbook+zip"'))
+
   const entryA = await requestText(`/api/opds/chapter/${chapterA.chapterId}`, { auth })
   expectStatus(entryA, 200, 'chapter A entry')
   assert.ok(entryA.text.includes('pse:lastRead="3"'))
