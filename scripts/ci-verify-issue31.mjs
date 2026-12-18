@@ -20,8 +20,8 @@ const longPath =
   '/mnt/manga/本子（长篇）/ERECT TOUCH (エレクトさわる)/' +
   '[ERECT TOUCH (エレクトさわる)]PANDRA saga 3rd ignition -雷光神姫アイギスマギア- III 電子書籍限定版 (62611)/' +
   '[ERECT TOUCH (エレクトさわる)]PANDRA saga 3rd ignition -雷光神姫アイギスマギア- III 電子書籍限定版.cbz'
-assert.isAbove(Array.from(longPath).length, 191)
-assert.isAtMost(Array.from(longPath).length, VARCHAR_PATH_MAX)
+assert.ok(Array.from(longPath).length > 191)
+assert.ok(Array.from(longPath).length <= VARCHAR_PATH_MAX)
 
 const longName = `${'章节名'.repeat(80)}.cbz`
 const scanned = [{ chapterName: longName, chapterPath: longPath, chapterType: 'zip' }]

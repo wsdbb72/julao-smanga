@@ -100,9 +100,9 @@ try {
   assert.deepEqual(await columnLengths(), afterFirst)
 
   const longChapterPath = `/mnt/manga/长目录/${'甲'.repeat(120)}/${'乙'.repeat(150)}.cbz`
-  assert.isAbove(longChapterPath.length, 191)
+  assert.ok(longChapterPath.length > 191)
   const longMangaPath = `/mnt/manga/${'长'.repeat(240)}`
-  assert.equal(Array.from(longMangaPath).length, 247)
+  assert.ok(Array.from(longMangaPath).length > 191 && Array.from(longMangaPath).length <= 512)
 
   const [manga] = await conn.execute(
     'INSERT INTO manga (pathId, mangaPath, parentPath, mangaCover) VALUES (?, ?, ?, ?)',
