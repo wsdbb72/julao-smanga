@@ -1,0 +1,1273 @@
+diff --git a/app/services/chapter_archive_service.ts b/app/services/chapter_archive_service.ts
+index b36e7c6..a387e70 100644
+--- a/app/services/chapter_archive_service.ts
++++ b/app/services/chapter_archive_service.ts
+@@ -29,7 +29,7 @@ export function is_extractable_archive_type(chapterType: string | null | undefin
+ 
+ /**
+  * 按章节类型分派解压器；三个解压库均按需动态 import，避免拖慢 HTTP 启动与首请求。
+- * - zip/cbz/epub 容器（chapterType=zip）：adm-zip
++ * - zip/cbz/epub 容器（chapterType=zip）：unzipper 分段流式解压（支持 >2GiB）
+  * - rar/cbr：node-unrar-js（WASM 版 unrar，无需系统 unrar 二进制）
+  * - 7z：node-7z + 镜像内 Alpine 7zip 的 /usr/bin/7z
+  */
+@@ -44,7 +44,7 @@ export async function extract_chapter_archive(
+   await fs.mkdir(outputDir, { recursive: true })
+   if (type === 'zip') {
+     const { unzipFile } = await import('#utils/unzip')
+-    unzipFile(sourceFile, outputDir)
++    await unzipFile(sourceFile, outputDir)
+     return type
+   }
+   if (type === 'rar') {
+diff --git a/app/services/scan/scan_chapter_reconcile.ts b/app/services/scan/scan_chapter_reconcile.ts
+new file mode 100644
+index 0000000..a975990
+--- /dev/null
++++ b/app/services/scan/scan_chapter_reconcile.ts
+@@ -0,0 +1,87 @@
++import path from 'node:path'
++import { normalizeChapterPathKey } from '#utils/chapter_path'
++import { isDirectoryChapterType } from '#utils/archive_types'
++import type { ExistingChapterLike, ScannedChapterLike } from './scan_chapter_plan.js'
++
++function pathKey(value: string | null | undefined) {
++  const normalized = normalizeChapterPathKey(value)
++  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
++}
++
++function portableDirname(value: string) {
++  return pathKey(path.posix.dirname(value))
++}
++
++function portableBasename(value: string) {
++  return path.posix.basename(value)
++}
++
++function chapterUsesDirectory(item: ScannedChapterLike) {
++  if (item.isDirectory === true) return true
++  if (item.isDirectory === false) return false
++  return isDirectoryChapterType(String(item.chapterType || '').toLowerCase())
++}
++
++/**
++ * 兼容历史“同名双层目录”章节路径。
++ *
++ * 同一章节在磁盘上可能是 `/manga/A/A`（两层同名目录），历史上 discovery 与 DB
++ * 可能分别选择外层 `/manga/A` 或内层 `/manga/A/A`。若新扫描发现的目录章节与
++ * DB 已有章节正好是“直接父子且基名相同”，视为同一章节并复用 DB 已有路径，
++ * 避免重扫时误删旧行（丢失阅读进度）再重建。
++ */
++export function reconcileSameNameNestedChapterPaths<
++  T extends ScannedChapterLike,
++  E extends ExistingChapterLike,
++>(
++  scanned: T[],
++  existing: E[],
++  toStoredPath: (item: T) => string,
++  resolveDataPath: (storedPath: string) => string,
++  isDirectoryPath: (physicalPath: string) => boolean
++): T[] {
++  if (!scanned.length || !existing.length) return scanned
++
++  const existingEntries = [...existing]
++    .sort((a, b) => a.chapterId - b.chapterId)
++    .map((chapter) => {
++      const key = pathKey(chapter.chapterPath)
++      return {
++        chapter,
++        key,
++        parentKey: portableDirname(key),
++        baseName: portableBasename(key),
++      }
++    })
++  const existingKeys = new Set(existingEntries.map((entry) => entry.key))
++  const usedExisting = new Set<string>()
++
++  return scanned.map((item) => {
++    const stored = pathKey(toStoredPath(item))
++    if (existingKeys.has(stored)) {
++      usedExisting.add(stored)
++      return item
++    }
++
++    if (!chapterUsesDirectory(item)) return item
++
++    const parentKey = portableDirname(stored)
++    const baseName = portableBasename(stored)
++    const candidate = existingEntries.find((entry) => {
++      if (usedExisting.has(entry.key) || entry.baseName !== baseName) return false
++      const type = String(entry.chapter.chapterType || '').toLowerCase()
++      if (type && !isDirectoryChapterType(type)) return false
++      return (
++        (entry.key === parentKey && entry.baseName === baseName) ||
++        (entry.parentKey === stored && entry.baseName === baseName)
++      )
++    })
++    if (!candidate) return item
++
++    const physicalPath = resolveDataPath(candidate.chapter.chapterPath)
++    if (!isDirectoryPath(physicalPath)) return item
++
++    usedExisting.add(candidate.key)
++    return { ...item, chapterPath: physicalPath }
++  })
++}
+diff --git a/app/services/scan/scan_discovery_service.ts b/app/services/scan/scan_discovery_service.ts
+index 817a00e..0db2335 100644
+--- a/app/services/scan/scan_discovery_service.ts
++++ b/app/services/scan/scan_discovery_service.ts
+@@ -122,6 +122,24 @@ export default class ScanDiscoveryService {
+       mangas = this.discoverWithTemplate(pathContent, template)
+     }
+ 
++    // 定向重扫时，如果显式配置的模板与目录层级不匹配（例如旧配置为
++    // manga_chapter_image，但目标是 category/manga/nested），尝试其余兼容模板，
++    // 仅接受 mangaTarget 的精确匹配，避免把无关目录结构带入结果。
++    const allowTargetFallback =
++      Boolean(input.mangaTarget) &&
++      resolvedTemplate.key !== 'custom' &&
++      !(
++        resolvedTemplate.key === 'auto' &&
++        (input.engine || resolveScanEngine()) !== 'template-v1'
++      )
++    if (allowTargetFallback && !mangas.some((manga) => this.chapterCount(manga) > 0)) {
++      const fallback = this.discoverTargetedFallback(pathContent, template)
++      if (fallback) {
++        template = fallback.template
++        mangas = [fallback.manga]
++      }
++    }
++
+     this.activeTemplate = template
+     this.emitItems = true
+     this.addStructureWarnings(pathContent, mangas, template)
+@@ -157,6 +175,7 @@ export default class ScanDiscoveryService {
+       priority: number
+     }
+     const ranked: RankedManga[] = []
++    const targetKey = this.input.mangaTarget ? scanPathKey(this.input.mangaTarget) : null
+ 
+     this.templateCandidates = templates.map((template, index) => {
+       this.emitItems = false
+@@ -165,7 +184,9 @@ export default class ScanDiscoveryService {
+       const score = this.scoreTemplate(template, mangas)
+       for (const manga of mangas) {
+         const mangaScore = manga.scanScore ?? this.scoreTemplate(template, [manga])
+-        if (!applyConfidenceThreshold || mangaScore >= 40) {
++        const isExactTarget =
++          targetKey !== null && scanPathKey(manga.mangaPath) === targetKey
++        if (!applyConfidenceThreshold || mangaScore >= 40 || isExactTarget) {
+           ranked.push({
+             manga,
+             template,
+@@ -246,6 +267,72 @@ export default class ScanDiscoveryService {
+     return selected.map((item) => item.manga)
+   }
+ 
++  private discoverTargetedFallback(root: string, initialTemplate: ScanTemplateInfo) {
++    const target = this.input.mangaTarget
++    if (!target) return null
++    const targetKey = scanPathKey(target)
++
++    type TargetCandidate = {
++      template: ScanTemplateInfo
++      manga: DiscoveredManga
++      score: number
++    }
++    const candidates: TargetCandidate[] = []
++    const emitBefore = this.emitItems
++    const ruleBefore = this.activeRule
++    this.emitItems = false
++    this.activeRule = null
++
++    for (const candidateTemplate of listConcreteScanTemplates()) {
++      if (candidateTemplate.key === initialTemplate.key) continue
++      const mangas = this.discoverWithTemplate(root, candidateTemplate)
++      const manga = mangas.find(
++        (item) => scanPathKey(item.mangaPath) === targetKey && this.chapterCount(item) > 0
++      )
++      if (!manga) continue
++      candidates.push({
++        template: candidateTemplate,
++        manga,
++        score: manga.scanScore ?? this.scoreTemplate(candidateTemplate, [manga]),
++      })
++    }
++
++    this.emitItems = emitBefore
++    this.activeRule = ruleBefore
++    if (!candidates.length) return null
++
++    candidates.sort(
++      (a, b) => b.score - a.score || a.template.mangaIndex - b.template.mangaIndex
++    )
++    const selected = candidates[0]
++    this.templateCandidates = candidates.map((item) => ({
++      key: item.template.key,
++      label: item.template.label,
++      pattern: item.template.pattern,
++      mangaFound: 1,
++      chapterFound: this.chapterCount(item.manga),
++      score: item.score,
++    }))
++    if (this.emitItems) {
++      this.items.push({
++        level: 'info',
++        category: 'summary',
++        targetType: 'path',
++        action: 'none',
++        reasonCode: 'SCAN_TEMPLATE_TARGET_FALLBACK',
++        reason: `定向扫描模板 ${initialTemplate.label} 未识别到章节，自动回退为 ${selected.template.label}`,
++        targetPath: target,
++        extra: {
++          fromTemplateKey: initialTemplate.key,
++          scanTemplateKey: selected.template.key,
++          pattern: selected.template.pattern,
++          candidates: this.templateCandidates,
++        },
++      })
++    }
++    return selected
++  }
++
+   private validatePath(pathContent: string): ScanDiscoveryResult | null {
+     const fallbackTemplate = resolveScanTemplate(this.input)
+     this.activeTemplate = fallbackTemplate
+@@ -343,7 +430,8 @@ export default class ScanDiscoveryService {
+           }
+           if (
+             this.templateHasIntermediateFolder(template) &&
+-            !this.chapterHasVolumeIntermediate(chapter.chapterName)
++            !this.chapterHasVolumeIntermediate(chapter.chapterName) &&
++            !this.chapterHasSameNameNestedDirectory(chapter)
+           ) {
+             score -= 35
+           }
+@@ -644,7 +732,9 @@ export default class ScanDiscoveryService {
+   private resolveChapterType(filePath: string) {
+     const stat = this.safeStat(filePath)
+     if (stat?.isDirectory()) {
+-      return this.hasDirectContentImages(filePath) ? 'img' : ''
++      return this.hasDirectContentImages(filePath) || this.hasSameNameImageChildDirectory(filePath)
++        ? 'img'
++        : ''
+     }
+ 
+     return archiveTypeFromPath(filePath) || ''
+@@ -723,6 +813,22 @@ export default class ScanDiscoveryService {
+     return result
+   }
+ 
++  /**
++   * 同名双层嵌套目录：`chapter/A/A/*.jpg` 中外层 `A` 只包含一个同名子目录 `A`
++   * 且子目录内直接有内容图，应整体识别为一个目录章节，而不是在章节层级报 NESTED。
++   */
++  private hasSameNameImageChildDirectory(dir: string) {
++    if (!this.safeStat(dir)?.isDirectory()) return false
++    const dirName = path.basename(dir)
++    const childDirs = this.safeReadDir(dir, 'directory').filter((entry) => {
++      if (this.isMetadataDirectory(entry)) return false
++      if (this.input.ignoreHiddenFiles && /^\./.test(entry)) return false
++      return this.safeStat(path.join(dir, entry))?.isDirectory()
++    })
++    if (childDirs.length !== 1 || childDirs[0] !== dirName) return false
++    return this.hasDirectContentImages(path.join(dir, childDirs[0]))
++  }
++
+   private hasChildDirectories(dir: string) {
+     if (this.childDirectoryCache.has(dir)) return this.childDirectoryCache.get(dir)!
+     if (!this.safeStat(dir)?.isDirectory()) return false
+@@ -759,6 +865,15 @@ export default class ScanDiscoveryService {
+     return this.looksLikeVolumeName(firstPart)
+   }
+ 
++  private chapterHasSameNameNestedDirectory(chapter: DiscoveredChapter) {
++    if (!chapter.isDirectory) return false
++    const baseName = path.basename(chapter.chapterPath)
++    if (Boolean(baseName) && baseName === path.basename(path.dirname(chapter.chapterPath))) {
++      return true
++    }
++    return this.hasSameNameImageChildDirectory(chapter.chapterPath)
++  }
++
+   private isMetadataDirectory(name: string) {
+     return name === '.smanga' || /smanga-info/.test(name)
+   }
+diff --git a/app/services/scan_manga_job.ts b/app/services/scan_manga_job.ts
+index 8dda805..3fb77bf 100644
+--- a/app/services/scan_manga_job.ts
++++ b/app/services/scan_manga_job.ts
+@@ -30,7 +30,7 @@ import { error_log, insert_manga_scan_log } from '#utils/log'
+ import { path as sqlPathType, media as sqlMediaType } from '@prisma/client'
+ import { metaKeyType } from '../type/index.js'
+ import { comicinfo_transform } from '#utils/meta'
+-import type { DiscoveredChapter, ScanReportItem } from './scan/scan_types.js'
++import type { DiscoveredChapter, ScanDiscoveryResult, ScanReportItem } from './scan/scan_types.js'
+ import { normalizeMetadataProfile } from './scan/scan_template_service.js'
+ import { parseMetadataProfileConfig, resolveScanEngine } from './scan/scan_config_service.js'
+ import type { MetadataProfileConfig, MetadataSource } from './scan/scan_types.js'
+@@ -44,11 +44,21 @@ import {
+   type ChapterSyncPlan,
+   type PlannedScannedChapter,
+ } from './scan/scan_chapter_plan.js'
++import { reconcileSameNameNestedChapterPaths } from './scan/scan_chapter_reconcile.js'
+ type PathRecord = sqlPathType & { media: sqlMediaType; storageRoot: StorageRootLike | null }
+ const logModule = '[manga scan]'
+ 
++function error_message(error: unknown) {
++  if (error && typeof error === 'object') {
++    const value = error as any
++    return value.code ? `${value.code}: ${value.message || value}` : String(value.message || value)
++  }
++  return String(error)
++}
++
+ export default class ScanMangaJob {
+   private pathId: number
++  private knownMangaId?: number
+   private pathInfo: PathRecord | null | void = null
+   private mediaRecord: sqlMediaType | null | void = null
+   private mangaRecord: any
+@@ -69,6 +79,7 @@ export default class ScanMangaJob {
+   private shouldSmangaMetaUpdate: boolean = true
+   private shouldChapterUpdate: boolean = true
+   private discoveredChapters: DiscoveredChapter[] = []
++  private preserveExistingChapterRows: boolean = false
+   private parsedMetadataConfig: MetadataProfileConfig | null = null
+   private scanRunId?: number
+   private forceChapterScan: boolean
+@@ -78,6 +89,7 @@ export default class ScanMangaJob {
+ 
+   constructor({
+     pathId,
++    mangaId,
+     mangaPath,
+     mangaName,
+     parentPath,
+@@ -88,6 +100,7 @@ export default class ScanMangaJob {
+     scanState,
+   }: {
+     pathId: number
++    mangaId?: number
+     pathInfo: any
+     mediaRecord: any
+     mangaPath: string
+@@ -100,6 +113,7 @@ export default class ScanMangaJob {
+     scanState?: MangaScanSnapshot
+   }) {
+     this.pathId = pathId
++    this.knownMangaId = mangaId
+     this.mangaPath = mangaPath
+     this.storedMangaPath = mangaPath
+     this.mangaName = mangaName
+@@ -130,8 +144,14 @@ export default class ScanMangaJob {
+ 
+     if (type === 'zip' || type === 'cbz' || type === 'epub') {
+       if (!isZipContainerPath(filePath)) return null
+-      const count = count_zip_images(filePath)
+-      return count !== null && count > 0 ? count : null
++      const count = await count_zip_images(filePath)
++      if (count === null) {
++        console.warn(
++          `[manga scan] mangaId=${this.mangaRecord?.mangaId ?? this.knownMangaId ?? '?'} 无法读取 ZIP 图片数，保留已有 picNum: ${filePath} (${type})`
++        )
++        return null
++      }
++      return count > 0 ? count : null
+     }
+ 
+     if (isDirectoryChapterType(type)) {
+@@ -425,6 +445,22 @@ export default class ScanMangaJob {
+     return this.metadata_source_enabled('comicinfo')
+   }
+ 
++  private reconcile_chapter_paths(chapterList: any[], chapterListSql: any[]) {
++    return reconcileSameNameNestedChapterPaths(
++      chapterList,
++      chapterListSql,
++      (item) => this.libraryPath.toStored(item.chapterPath),
++      (stored) => this.libraryPath.resolveDataPath(stored),
++      (physicalPath) => {
++        try {
++          return fs.statSync(physicalPath).isDirectory()
++        } catch {
++          return false
++        }
++      }
++    )
++  }
++
+   private async scan_discovered_chapters(
+     mangaInsert: Prisma.mangaCreateInput,
+     subTitle: string,
+@@ -449,11 +485,11 @@ export default class ScanMangaJob {
+       return
+     }
+ 
+-    const chapterList = this.discoveredChapters
+     const chapterListSql: any = await prisma.chapter.findMany({
+       where: { mangaId: this.mangaRecord.mangaId },
+     })
+     await this.repair_chapter_media_ids(chapterListSql)
++    const chapterList = this.reconcile_chapter_paths(this.discoveredChapters, chapterListSql)
+ 
+     const plan = buildChapterSyncPlan(chapterList, chapterListSql, (item) =>
+       this.libraryPath.toStored(item.chapterPath)
+@@ -528,6 +564,40 @@ export default class ScanMangaJob {
+     }
+   }
+ 
++  private async find_existing_manga_for_reuse() {
++    if (this.knownMangaId) {
++      return prisma.manga.findUnique({
++        where: { mangaId: this.knownMangaId },
++        select: { mangaId: true, deleteFlag: true },
++      })
++    }
++
++    const where: any = { mangaPath: this.storedMangaPath }
++    if (this.libraryPath.usesStorageRoot) where.pathId = this.pathId
++    else if (this.mediaRecord?.mediaId) where.mediaId = this.mediaRecord.mediaId
++
++    return prisma.manga.findFirst({
++      where,
++      select: { mangaId: true, deleteFlag: true },
++    })
++  }
++
++  private discovery_error_details(mangaPath: string, discovery: ScanDiscoveryResult) {
++    const template = discovery.template
++    const candidates = discovery.templateCandidates
++      .slice(0, 5)
++      .map((item) => `${item.key}:score=${item.score},manga=${item.mangaFound},chapter=${item.chapterFound}`)
++      .join('|')
++    return (
++      `mangaPath=${mangaPath}; template=${template?.key || 'unknown'}(${template?.pattern || ''}); ` +
++      `filesystemComplete=${discovery.filesystemComplete}; candidates=[${candidates}]`
++    )
++  }
++
++  private discovery_error_message(mangaPath: string, discovery: ScanDiscoveryResult) {
++    return `未能完整识别这部漫画的章节，请检查漫画目录和扫描模板 (${this.discovery_error_details(mangaPath, discovery)})`
++  }
++
+   private async runInternal() {
+     const pathId = this.pathId
+     this.pathInfo = await prisma.path
+@@ -582,10 +652,27 @@ export default class ScanMangaJob {
+           mangaTarget: mangaPath,
+         })
+         const manga = discovery.mangas[0]
+-        if (!discovery.ok || !discovery.filesystemComplete || !manga) {
+-          throw new Error('未能完整识别这部漫画的章节，请检查漫画目录和扫描模板')
++        if (discovery.ok && discovery.filesystemComplete && manga && manga.chapters.length > 0) {
++          this.discoveredChapters = manga.chapters
++        } else if (discovery.ok && discovery.filesystemComplete) {
++          // 未发现可用章节时，若该漫画已有活跃章节，保留旧行并让定向重扫幂等成功；
++          // 只有磁盘确实无章节且 DB 也没有任何可复用章节时才失败。
++          const existing = await this.find_existing_manga_for_reuse()
++          const existingCount = existing && !existing.deleteFlag
++            ? await prisma.chapter.count({ where: { mangaId: existing.mangaId, deleteFlag: 0 } })
++            : 0
++          if (existingCount > 0) {
++            this.preserveExistingChapterRows = true
++            this.discoveredChapters = []
++            console.warn(
++              `[manga scan] mangaId=${existing!.mangaId} 定向扫描未发现可用章节，复用已有 ${existingCount} 个章节；${this.discovery_error_details(mangaPath, discovery)}`
++            )
++          } else {
++            throw new Error(this.discovery_error_message(mangaPath, discovery))
++          }
++        } else {
++          throw new Error(this.discovery_error_message(mangaPath, discovery))
+         }
+-        this.discoveredChapters = manga.chapters
+       }
+     }
+ 
+@@ -652,6 +739,32 @@ export default class ScanMangaJob {
+       this.shouldChapterUpdate = this.forceChapterScan || await this.should_chapter_update()
+     }
+ 
++    if (this.preserveExistingChapterRows) {
++      if (!this.mangaRecord) {
++        throw new Error(
++          `未能完整识别这部漫画的章节，请检查漫画目录和扫描模板 (mangaPath=${mangaPath}, 已发现章节为空)`
++        )
++      }
++      await this.meta_scan()
++      await this.meta_scan_series()
++      if (!this.mangaRecord.mangaCover || this.shouldSmangaMetaUpdate || reloadCover) {
++        await this.manga_poster(mangaPath)
++      }
++      const chapterCount = await prisma.chapter.count({
++        where: { mangaId: this.mangaRecord.mangaId, deleteFlag: 0 },
++      })
++      await prisma.manga.update({
++        where: { mangaId: this.mangaRecord.mangaId },
++        data: { chapterCount },
++      })
++      await insert_manga_scan_log({
++        mangaId: this.mangaRecord.mangaId,
++        mangaName: this.mangaRecord.mangaName,
++        newChapters: 0,
++      })
++      return
++    }
++
+     if (this.discoveredChapters.length) {
+       await this.scan_discovered_chapters(mangaInsert, subTitle, reloadCover)
+       return
+@@ -753,6 +866,7 @@ export default class ScanMangaJob {
+         where: { mangaId: this.mangaRecord.mangaId },
+       })
+       await this.repair_chapter_media_ids(chapterListSql)
++      chapterList = this.reconcile_chapter_paths(chapterList, chapterListSql)
+ 
+       const plan = buildChapterSyncPlan(chapterList, chapterListSql, (item) =>
+         this.libraryPath.toStored(item.chapterPath)
+@@ -1217,16 +1331,25 @@ export default class ScanMangaJob {
+    * @returns 封面路径
+    */
+   async chapter_poster(dir: string) {
+-    const cover = await prepareScannedChapterCover({
+-      dir,
+-      metadataDir: this.smangaMetaFolder,
+-      cloud: this.isCloudMedia,
+-      chapterType: this.chapterRecord.chapterType,
+-      chapterId: this.chapterRecord.chapterId,
+-      taskName: `scan_path_${this.pathId}`,
+-      cacheDirectory: this.cachePath,
+-      libraryPath: this.libraryPath,
+-    })
++    let cover
++    try {
++      cover = await prepareScannedChapterCover({
++        dir,
++        metadataDir: this.smangaMetaFolder,
++        cloud: this.isCloudMedia,
++        chapterType: this.chapterRecord.chapterType,
++        chapterId: this.chapterRecord.chapterId,
++        taskName: `scan_path_${this.pathId}`,
++        cacheDirectory: this.cachePath,
++        libraryPath: this.libraryPath,
++      })
++    } catch (error) {
++      console.warn(
++        `[manga scan] mangaId=${this.mangaRecord?.mangaId ?? '?'} chapterId=${this.chapterRecord?.chapterId ?? '?'} ` +
++          `封面提取失败，继续扫描: ${dir} (${this.chapterRecord?.chapterType || 'unknown'}): ${error_message(error)}`
++      )
++      return ''
++    }
+     if (!cover) return ''
+ 
+     const coverStored = truncate_varchar(cover.stored)
+diff --git a/app/utils/unzip.ts b/app/utils/unzip.ts
+index 3bc4ea2..e9d01b5 100644
+--- a/app/utils/unzip.ts
++++ b/app/utils/unzip.ts
+@@ -1,8 +1,8 @@
+-import fs from 'fs'
+-import path from 'path'
++import fs from 'node:fs'
++import path from 'node:path'
++import { pipeline } from 'node:stream/promises'
+ import { createRequire } from 'module'
+ const require = createRequire(import.meta.url)
+-const AdmZip = require('adm-zip')
+ const unzipper = require('unzipper')
+ import { first_archive_cover_or_image, is_archive_image } from './index.js'
+ import { parseStringPromise } from 'xml2js'
+@@ -10,127 +10,172 @@ import { mark_module_loaded } from './request_timing.js'
+ 
+ mark_module_loaded('utils:unzip')
+ 
+-export function unzipFile(zipFilePath: string, outputDir: string) {
+-  const zip = new AdmZip(zipFilePath)
+-  zip.extractAllTo(outputDir, true)
++// 最大 ZIP 注释（65535）+ EOCD（22），避免带注释的归档定位不到中央目录。
++const ZIP_OPEN_OPTIONS = { tailSize: 65557 }
++
++function archiveErrorMessage(error: unknown) {
++  if (error && typeof error === 'object') {
++    const value = error as any
++    return value.code ? `${value.code}: ${value.message || value}` : String(value.message || value)
++  }
++  return String(error)
++}
++
++function open_zip_file(zipFilePath: string) {
++  return unzipper.Open.file(zipFilePath, ZIP_OPEN_OPTIONS)
++}
++
++function zip_file_entries(directory: any): any[] {
++  return Array.isArray(directory?.files) ? directory.files : []
++}
++
++function is_symlink_entry(entry: any) {
++  const mode = (Number(entry?.externalFileAttributes || 0) >>> 16) & 0o170000
++  return mode === 0o120000
++}
++
++async function write_entry_to_file(entry: any, outputFilePath: string) {
++  fs.mkdirSync(path.dirname(outputFilePath), { recursive: true })
++  await pipeline(entry.stream(), fs.createWriteStream(outputFilePath))
++}
++
++async function read_entry_limited(entry: any, maxBytes: number) {
++  if (Number.isFinite(maxBytes) && Number(entry?.uncompressedSize || 0) > maxBytes) {
++    throw new Error(`entry size exceeds limit (${maxBytes} bytes)`)
++  }
++
++  const chunks: Buffer[] = []
++  let total = 0
++  for await (const raw of entry.stream()) {
++    const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
++    total += chunk.length
++    if (total > maxBytes) throw new Error(`entry size exceeds limit (${maxBytes} bytes)`)
++    chunks.push(chunk)
++  }
++  return Buffer.concat(chunks)
++}
++
++function find_comicinfo_entry(entries: any[]) {
++  return entries.find(
++    (entry) =>
++      entry.type === 'File' &&
++      path.basename(entry.path || '').toLowerCase() === 'comicinfo.xml'
++  )
++}
++
++/**
++ * 流式解压 ZIP/CBZ/EPUB。逐条目按中央目录偏移读取并校验目标路径，
++ * 不再把整个归档读入内存，因此支持 >2GiB 文件且避免 zip-slip / symlink 落盘。
++ */
++export async function unzipFile(zipFilePath: string, outputDir: string) {
++  const directory = await open_zip_file(zipFilePath)
++  const root = path.resolve(outputDir)
++  fs.mkdirSync(root, { recursive: true })
++
++  for (const entry of zip_file_entries(directory)) {
++    if (is_symlink_entry(entry)) continue
++
++    const normalized = String(entry.path || '')
++      .replace(/\\/g, '/')
++      .replace(/^\/+/, '')
++    if (!normalized) continue
++
++    const destination = path.resolve(root, normalized)
++    const relative = path.relative(root, destination)
++    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
++      continue
++    }
++
++    if (entry.type === 'Directory' || normalized.endsWith('/')) {
++      fs.mkdirSync(destination, { recursive: true })
++      continue
++    }
++
++    await write_entry_to_file(entry, destination)
++  }
+ }
+ 
+ /** 统计 ZIP/CBZ/EPUB 等 zip 容器内有效图片条目数；失败返回 null。 */
+-export function count_zip_images(zipFilePath: string): number | null {
++export async function count_zip_images(zipFilePath: string): Promise<number | null> {
+   try {
+-    const zip = new AdmZip(zipFilePath)
+-    return zip.getEntries().filter((entry: any) => {
+-      if (entry.isDirectory) return false
+-      return is_archive_image(entry.entryName || entry.name || '')
++    const directory = await open_zip_file(zipFilePath)
++    return zip_file_entries(directory).filter((entry) => {
++      if (entry.type !== 'File') return false
++      return is_archive_image(entry.path || '')
+     }).length
+   } catch {
+     return null
+   }
+ }
+ 
+-// unzipFile('path/to/file.zip', 'output/directory')
+-
+-export async function extractFirstImageSync(
+-  zipFilePath: string,
+-  outputFilePath: string
+-): Promise<boolean> {
++async function extract_first_image(zipFilePath: string, outputFilePath: string) {
+   try {
+-    const zip = fs.readFileSync(zipFilePath)
+-    const directory = await unzipper.Open.buffer(zip)
+-    const imgs: any = directory.files.filter((file: any) => {
+-      return file.type === 'File' && is_archive_image(file.path)
++    const directory = await open_zip_file(zipFilePath)
++    const imgs = zip_file_entries(directory).filter((entry) => {
++      return entry.type === 'File' && is_archive_image(entry.path || '')
+     })
+ 
+     if (imgs.length === 0) return false
+-    const selectedImgPath = first_archive_cover_or_image(imgs.map((file: any) => file.path))
+-    const selectedImg = imgs.find((file: any) => file.path === selectedImgPath)
++    const selectedPath = first_archive_cover_or_image(imgs.map((entry) => entry.path))
++    const selectedImg = imgs.find((entry) => entry.path === selectedPath)
+     if (!selectedImg) return false
+ 
+-    const outputDirPath = path.dirname(outputFilePath)
+-
+-    if (!fs.existsSync(outputDirPath)) {
+-      fs.mkdirSync(outputDirPath, { recursive: true })
+-    }
+-
+-    const content = await selectedImg.buffer()
+-    fs.writeFileSync(outputFilePath, content)
+-
++    await write_entry_to_file(selectedImg, outputFilePath)
+     return true
+   } catch (error) {
+-    console.error('Error extracting image:', error)
++    console.error('Error extracting image:', archiveErrorMessage(error))
+     return false
+   }
+ }
+ 
++export async function extractFirstImageSync(
++  zipFilePath: string,
++  outputFilePath: string
++): Promise<boolean> {
++  return extract_first_image(zipFilePath, outputFilePath)
++}
++
+ export async function extractFirstImageSyncOrder(
+   zipFilePath: string,
+   outputFilePath: string
+ ): Promise<boolean> {
+-  try {
+-    const zip = fs.readFileSync(zipFilePath)
+-    const directory = await unzipper.Open.buffer(zip)
+-    const imgs: any = directory.files.filter((file: any) => {
+-      return file.type === 'File' && is_archive_image(file.path)
+-    })
++  return extract_first_image(zipFilePath, outputFilePath)
++}
+ 
+-    if (imgs.length === 0) return false
++export async function extract_cover(zipFilePath: string, outputDir: string) {
++  try {
++    const directory = await open_zip_file(zipFilePath)
++    const entries = zip_file_entries(directory).filter((entry) => entry.type === 'File')
++    if (entries.length === 0) return false
+ 
+-    const selectedImgPath = first_archive_cover_or_image(imgs.map((file: any) => file.path))
+-    const selectedImg = imgs.find((file: any) => file.path === selectedImgPath)
+-    if (!selectedImg) return false
++    const firstImagePath = first_archive_cover_or_image(
++      entries.map((entry) => entry.path || '')
++    )
++    if (!firstImagePath) return false
+ 
+-    const content = await selectedImg.buffer()
+-    fs.writeFileSync(outputFilePath, content)
++    const coverEntry = entries.find((entry) => entry.path === firstImagePath)
++    if (!coverEntry) return false
+ 
++    await write_entry_to_file(coverEntry, outputDir)
+     return true
+   } catch (error) {
+-    console.error('Error extracting image:', error)
++    console.warn(`[archive] cover extraction failed for ${zipFilePath}: ${archiveErrorMessage(error)}`)
+     return false
+   }
+ }
+ 
+-export async function extract_cover(zipFilePath: string, outputDir: string) {
+-  const zip = new AdmZip(zipFilePath)
+-  const entries = zip.getEntries()
+-  if (entries.length === 0) return false
+-
+-  const firstImagePath = first_archive_cover_or_image(
+-    entries
+-      .filter((entry: any) => !entry.isDirectory)
+-      .map((entry: any) => entry.entryName || entry.name)
+-  )
+-  if (!firstImagePath) return false
+-
+-  const coverEntry = entries.find((entry: any) => {
+-    return (entry.entryName || entry.name) === firstImagePath
+-  })
+-  if (!coverEntry) return false
+-  // outputDir 是文件则取其路径
+-  // const coverFileName = path.basename(outputDir)
+-  // outputDir = path.dirname(outputDir)
+-  // coverEntry.name = coverFileName;
+-
+-  const buffer = zip.readFile(coverEntry)
+-
+-  // zip.extractEntryTo(coverEntry, outputDir, true)
+-  fs.writeFileSync(outputDir, buffer)
+-
+-  return true
+-}
+-
+ export async function extract_metadata(zipFilePath: string, maxBytes = Number.POSITIVE_INFINITY) {
+-  const zip = new AdmZip(zipFilePath)
+-  const entries = zip.getEntries()
+-  if (entries.length === 0) return false
+-
+-  let coverEntry = entries.find((entry: any) => entry.name === 'ComicInfo.xml')
+-  if (!coverEntry) return false
+-  if (Number(coverEntry.header?.size || 0) > maxBytes) return false
+-
+-  const ComicInfo = zip.readAsText(coverEntry.name)
+-  const ComicInfoJson = await parseStringPromise(ComicInfo)
++  try {
++    const directory = await open_zip_file(zipFilePath)
++    const comicInfoEntry = find_comicinfo_entry(zip_file_entries(directory))
++    if (!comicInfoEntry) return false
+ 
+-  return ComicInfoJson
++    const xmlContent = await read_entry_limited(comicInfoEntry, maxBytes)
++    return await parseStringPromise(xmlContent.toString('utf8'))
++  } catch (error) {
++    console.warn(`[archive] ComicInfo extraction failed for ${zipFilePath}: ${archiveErrorMessage(error)}`)
++    return false
++  }
+ }
+ 
+ /**
+@@ -144,46 +189,37 @@ export async function extractCoverAndMetadata(
+   outputDir: string
+ ): Promise<{ coverPath: string | null; metadata: any }> {
+   try {
+-    // Ensure output directory exists
+     if (!fs.existsSync(outputDir)) {
+       fs.mkdirSync(outputDir, { recursive: true })
+     }
+ 
+-    const zip = fs.readFileSync(zipFilePath)
+-    const directory = await unzipper.Open.buffer(zip)
++    const directory = await open_zip_file(zipFilePath)
++    const entries = zip_file_entries(directory).filter((entry) => entry.type === 'File')
+     let coverPath: string | null = null
+     let metadata: any = {}
+ 
+-    // Find and extract cover image
+-    const imgs: any = directory.files.filter((file: any) => {
+-      return file.type === 'File' && is_archive_image(file.path)
+-    })
+-
++    const imgs = entries.filter((entry) => is_archive_image(entry.path || ''))
+     if (imgs.length > 0) {
+-      const selectedImgPath = first_archive_cover_or_image(imgs.map((file: any) => file.path))
+-      const selectedImg = imgs.find((file: any) => file.path === selectedImgPath)
++      const selectedImgPath = first_archive_cover_or_image(imgs.map((entry) => entry.path))
++      const selectedImg = imgs.find((entry) => entry.path === selectedImgPath)
+       if (!selectedImg) return { coverPath, metadata }
+ 
+       const coverFileName = path.basename(selectedImg.path)
+       coverPath = path.join(outputDir, coverFileName)
+-
+-      const content = await selectedImg.buffer()
+-      fs.writeFileSync(coverPath, content)
++      await write_entry_to_file(selectedImg, coverPath)
+     }
+ 
+-    // Find and parse ComicInfo.xml
+-    const comicInfoFile = directory.files.find((file: any) => {
+-      return file.type === 'File' && path.basename(file.path).toLowerCase() === 'comicinfo.xml'
+-    })
+-
+-    if (comicInfoFile) {
+-      const xmlContent = await comicInfoFile.buffer()
+-      metadata = await parseStringPromise(xmlContent.toString())
++    const comicInfoEntry = find_comicinfo_entry(entries)
++    if (comicInfoEntry) {
++      const xmlContent = await read_entry_limited(comicInfoEntry, Number.POSITIVE_INFINITY)
++      metadata = await parseStringPromise(xmlContent.toString('utf8'))
+     }
+ 
+     return { coverPath, metadata }
+   } catch (error) {
+-    console.error('Error extracting cover and metadata:', error)
++    console.error('Error extracting cover and metadata:', archiveErrorMessage(error))
+     return { coverPath: null, metadata: {} }
+   }
+ }
++
++// unzipFile('path/to/file.zip', 'output/directory')
+diff --git a/tests/unit/archive_large_file.spec.ts b/tests/unit/archive_large_file.spec.ts
+new file mode 100644
+index 0000000..0d085f2
+--- /dev/null
++++ b/tests/unit/archive_large_file.spec.ts
+@@ -0,0 +1,127 @@
++import fs from 'node:fs'
++import os from 'node:os'
++import path from 'node:path'
++import { createRequire } from 'node:module'
++import { test } from '@japa/runner'
++import {
++  count_zip_images,
++  extractCoverAndMetadata,
++  extractFirstImageSync,
++  extractFirstImageSyncOrder,
++  extract_cover,
++  extract_metadata,
++  unzipFile,
++} from '#utils/unzip'
++
++const require = createRequire(import.meta.url)
++const AdmZip = require('adm-zip')
++
++const TWO_GIB = 2 * 1024 * 1024 * 1024
++
++/** 将普通 zip 的本地条目与中央目录整体后移，生成 >2GiB 的稀疏 zip。 */
++function writeSparseShiftedZip(sourceZip: string, targetZip: string, shift: number) {
++  const buffer = fs.readFileSync(sourceZip)
++  const eocdPos = buffer.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]))
++  if (eocdPos < 0) throw new Error('EOCD not found')
++  const cdSize = buffer.readUInt32LE(eocdPos + 12)
++  const cdOffset = buffer.readUInt32LE(eocdPos + 16)
++  const prefix = buffer.subarray(0, cdOffset)
++  const central = Buffer.from(buffer.subarray(cdOffset, cdOffset + cdSize))
++  const eocd = Buffer.from(buffer.subarray(eocdPos))
++
++  let offset = 0
++  while (offset < central.length) {
++    if (central.readUInt32LE(offset) !== 0x02014b50) throw new Error('central directory invalid')
++    const nameLen = central.readUInt16LE(offset + 28)
++    const extraLen = central.readUInt16LE(offset + 30)
++    const commentLen = central.readUInt16LE(offset + 32)
++    const oldLocalOffset = central.readUInt32LE(offset + 42)
++    central.writeUInt32LE(oldLocalOffset + shift, offset + 42)
++    offset += 46 + nameLen + extraLen + commentLen
++  }
++
++  const newCdOffset = shift + prefix.length
++  eocd.writeUInt32LE(newCdOffset, 16)
++  const fd = fs.openSync(targetZip, 'w')
++  try {
++    fs.writeSync(fd, prefix, 0, prefix.length, shift)
++    fs.writeSync(fd, central, 0, central.length, newCdOffset)
++    fs.writeSync(fd, eocd, 0, eocd.length, newCdOffset + central.length)
++  } finally {
++    fs.closeSync(fd)
++  }
++}
++
++test.group('large zip archive support (Issue #29)', () => {
++  test('counts, extracts cover/metadata and unpacks a >2GiB sparse zip without readFileSync', async ({
++    assert,
++  }) => {
++    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'smanga-large-zip-'))
++    try {
++      const smallZip = path.join(tmpDir, 'small.cbz')
++      const largeZip = path.join(tmpDir, 'large.cbz')
++      const zip = new AdmZip()
++      zip.addFile('001.jpg', Buffer.from('first-image'))
++      zip.addFile('002-cover.jpg', Buffer.from('cover-image'))
++      zip.addFile('dir/003.png', Buffer.from('third-image'))
++      zip.addFile('ComicInfo.xml', Buffer.from('<ComicInfo><Title>大文件回归</Title></ComicInfo>'))
++      zip.writeZip(smallZip)
++
++      writeSparseShiftedZip(smallZip, largeZip, TWO_GIB + 65536)
++      assert.isAbove(fs.statSync(largeZip).size, TWO_GIB)
++
++      assert.equal(await count_zip_images(largeZip), 3)
++
++      const coverPath = path.join(tmpDir, 'cover.jpg')
++      assert.isTrue(await extract_cover(largeZip, coverPath))
++      assert.equal(fs.readFileSync(coverPath, 'utf8'), 'cover-image')
++
++      const firstPath = path.join(tmpDir, 'first.jpg')
++      assert.isTrue(await extractFirstImageSync(largeZip, firstPath))
++      assert.equal(fs.readFileSync(firstPath, 'utf8'), 'cover-image')
++      const orderedPath = path.join(tmpDir, 'ordered.jpg')
++      assert.isTrue(await extractFirstImageSyncOrder(largeZip, orderedPath))
++      assert.equal(fs.readFileSync(orderedPath, 'utf8'), 'cover-image')
++
++      const metadata = await extract_metadata(largeZip)
++      assert.equal(metadata.ComicInfo.Title[0], '大文件回归')
++      assert.isFalse(await extract_metadata(largeZip, 8))
++
++      const combined = await extractCoverAndMetadata(largeZip, path.join(tmpDir, 'combined'))
++      assert.equal(combined.coverPath, path.join(tmpDir, 'combined', '002-cover.jpg'))
++      assert.equal(combined.metadata.ComicInfo.Title[0], '大文件回归')
++
++      const unzipDir = path.join(tmpDir, 'unzipped')
++      await unzipFile(largeZip, unzipDir)
++      assert.equal(fs.readFileSync(path.join(unzipDir, '001.jpg'), 'utf8'), 'first-image')
++      assert.equal(fs.readFileSync(path.join(unzipDir, 'dir', '003.png'), 'utf8'), 'third-image')
++      assert.equal(fs.readFileSync(path.join(unzipDir, 'ComicInfo.xml'), 'utf8').includes('大文件回归'), true)
++    } finally {
++      fs.rmSync(tmpDir, { recursive: true, force: true })
++    }
++  })
++
++  test('degrades safely for corrupt >2GiB archives instead of throwing', async ({ assert }) => {
++    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'smanga-broken-large-zip-'))
++    try {
++      const broken = path.join(tmpDir, 'broken.cbz')
++      const fd = fs.openSync(broken, 'w')
++      try {
++        fs.ftruncateSync(fd, TWO_GIB + 4096)
++      } finally {
++        fs.closeSync(fd)
++      }
++
++      assert.isNull(await count_zip_images(broken))
++      assert.isFalse(await extract_cover(broken, path.join(tmpDir, 'cover.jpg')))
++      assert.isFalse(await extract_metadata(broken, 1024))
++      assert.isFalse(await extractFirstImageSync(broken, path.join(tmpDir, 'first.jpg')))
++      assert.deepEqual(await extractCoverAndMetadata(broken, path.join(tmpDir, 'out')), {
++        coverPath: null,
++        metadata: {},
++      })
++    } finally {
++      fs.rmSync(tmpDir, { recursive: true, force: true })
++    }
++  })
++})
+diff --git a/tests/unit/archive_types.spec.ts b/tests/unit/archive_types.spec.ts
+index 800ae81..16c9d41 100644
+--- a/tests/unit/archive_types.spec.ts
++++ b/tests/unit/archive_types.spec.ts
+@@ -32,7 +32,7 @@ test.group('archive type compatibility', () => {
+     assert.isFalse(isZipContainerPath('/books/a.cbr'))
+   })
+ 
+-  test('counts valid image entries in zip/epub/cbz containers', ({ assert }) => {
++  test('counts valid image entries in zip/epub/cbz containers', async ({ assert }) => {
+     const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'smanga-archive-count-'))
+     const archive = path.join(fixture, 'book.epub')
+     try {
+@@ -44,8 +44,8 @@ test.group('archive type compatibility', () => {
+       zip.addFile('.hidden.jpg', Buffer.from('hidden'))
+       zip.writeZip(archive)
+ 
+-      assert.equal(count_zip_images(archive), 2)
+-      assert.isNull(count_zip_images(path.join(fixture, 'missing.cbz')))
++      assert.equal(await count_zip_images(archive), 2)
++      assert.isNull(await count_zip_images(path.join(fixture, 'missing.cbz')))
+     } finally {
+       fs.rmSync(fixture, { recursive: true, force: true })
+     }
+diff --git a/tests/unit/scan_nested_target.spec.ts b/tests/unit/scan_nested_target.spec.ts
+new file mode 100644
+index 0000000..3abe0ff
+--- /dev/null
++++ b/tests/unit/scan_nested_target.spec.ts
+@@ -0,0 +1,213 @@
++import fs from 'node:fs'
++import os from 'node:os'
++import path from 'node:path'
++import { test } from '@japa/runner'
++import ScanDiscoveryService from '#services/scan/scan_discovery_service'
++import { buildChapterSyncPlan } from '#services/scan/scan_chapter_plan'
++import { reconcileSameNameNestedChapterPaths } from '#services/scan/scan_chapter_reconcile'
++
++function writeImages(dir: string, count: number) {
++  fs.mkdirSync(dir, { recursive: true })
++  for (let index = 1; index <= count; index += 1) {
++    fs.writeFileSync(
++      path.join(dir, `${String(index).padStart(3, '0')}.jpg`),
++      Buffer.from([0xff, 0xd8, 0xff, 0xd9])
++    )
++  }
++}
++
++function createIssue30Fixture() {
++  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'smanga-issue30-'))
++  const cos = path.join(root, 'cos')
++  const manga = path.join(cos, 'titi')
++  const names = ['titi 紫内衣 34P1V140MB', 'titi 白皇后 73P325MB']
++  for (const [index, name] of names.entries()) {
++    const outer = path.join(manga, name)
++    writeImages(path.join(outer, name), index === 0 ? 3 : 2)
++  }
++  return { root, cos, manga, names }
++}
++
++test.group('Issue #30 same-name nested directories', () => {
++  test('discovers one directory chapter for chapter/A/A/<images> under manga_chapter_image', ({
++    assert,
++  }) => {
++    const fixture = createIssue30Fixture()
++    try {
++      const result = new ScanDiscoveryService().discoverPath({
++        pathContent: fixture.cos,
++        mediaType: 0,
++        directoryFormat: 0,
++        scanTemplateKey: 'manga_chapter_image',
++        metadataProfileKey: 'none',
++        ignoreHiddenFiles: true,
++        isCloudMedia: 0,
++        engine: 'template-v2',
++        mangaTarget: fixture.manga,
++      })
++
++      assert.isTrue(result.ok)
++      assert.isTrue(result.filesystemComplete)
++      assert.lengthOf(result.mangas, 1)
++      assert.equal(result.mangas[0].mangaPath, fixture.manga)
++      assert.lengthOf(result.mangas[0].chapters, 2)
++      assert.deepEqual(
++        result.mangas[0].chapters.map((chapter) => chapter.chapterPath).sort(),
++        fixture.names.map((name) => path.join(fixture.manga, name)).sort()
++      )
++      assert.deepEqual(
++        result.mangas[0].chapters.map((chapter) => chapter.chapterType),
++        ['img', 'img']
++      )
++      assert.equal(result.summary.chapterFound, 2)
++    } finally {
++      fs.rmSync(fixture.root, { recursive: true, force: true })
++    }
++  })
++
++  test('auto discovery keeps the exact mangaTarget candidate and finds both chapters', ({ assert }) => {
++    const fixture = createIssue30Fixture()
++    try {
++      const result = new ScanDiscoveryService().discoverPath({
++        pathContent: fixture.cos,
++        mediaType: 0,
++        directoryFormat: 0,
++        scanTemplateKey: 'auto',
++        metadataProfileKey: 'none',
++        ignoreHiddenFiles: true,
++        isCloudMedia: 0,
++        engine: 'template-v2',
++        mangaTarget: fixture.manga,
++      })
++
++      assert.isTrue(result.ok)
++      assert.equal(result.template.key, 'manga_chapter_image')
++      assert.lengthOf(result.mangas, 1)
++      assert.lengthOf(result.mangas[0].chapters, 2)
++      assert.equal(result.summary.chapterFound, 2)
++    } finally {
++      fs.rmSync(fixture.root, { recursive: true, force: true })
++    }
++  })
++
++  test('fixed legacy template falls back to a compatible category template for a targeted rescan', ({
++    assert,
++  }) => {
++    const fixture = createIssue30Fixture()
++    try {
++      const result = new ScanDiscoveryService().discoverPath({
++        pathContent: fixture.root,
++        mediaType: 0,
++        directoryFormat: 0,
++        scanTemplateKey: null,
++        metadataProfileKey: 'none',
++        ignoreHiddenFiles: true,
++        isCloudMedia: 0,
++        engine: 'template-v2',
++        mangaTarget: fixture.manga,
++      })
++
++      assert.isTrue(result.ok)
++      assert.isTrue(result.filesystemComplete)
++      assert.equal(result.template.key, 'category_manga_chapter_image')
++      assert.lengthOf(result.mangas, 1)
++      assert.lengthOf(result.mangas[0].chapters, 2)
++      assert.isTrue(
++        result.items.some((item) => item.reasonCode === 'SCAN_TEMPLATE_TARGET_FALLBACK')
++      )
++    } finally {
++      fs.rmSync(fixture.root, { recursive: true, force: true })
++    }
++  })
++
++  test('auto targeted discovery accepts a low-score exact target template (score threshold bypass)', ({
++    assert,
++  }) => {
++    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'smanga-issue30-threshold-'))
++    try {
++      const cos = path.join(root, 'cos')
++      const manga = path.join(cos, 'nested-manga')
++      writeImages(path.join(manga, 'layer-one', 'inner-one'), 1)
++      writeImages(path.join(manga, 'layer-two', 'inner-two'), 1)
++
++      const result = new ScanDiscoveryService().discoverPath({
++        pathContent: cos,
++        mediaType: 0,
++        directoryFormat: 0,
++        scanTemplateKey: 'auto',
++        metadataProfileKey: 'none',
++        ignoreHiddenFiles: true,
++        isCloudMedia: 0,
++        engine: 'template-v2',
++        mangaTarget: manga,
++      })
++
++      assert.isTrue(result.ok)
++      assert.equal(result.template.key, 'manga_volume_chapter_image')
++      assert.lengthOf(result.mangas, 1)
++      assert.lengthOf(result.mangas[0].chapters, 2)
++      assert.isBelow(result.mangas[0].scanScore!, 40)
++    } finally {
++      fs.rmSync(root, { recursive: true, force: true })
++    }
++  })
++
++  test('reuses existing parent/leaf paths for same-name nested directories so rescan is idempotent', ({
++    assert,
++  }) => {
++    const fixture = createIssue30Fixture()
++    try {
++      const existing = fixture.names.map((name, index) => ({
++        chapterId: 371703 + index,
++        chapterName: `${name} - ${name}`,
++        chapterPath: path.join(fixture.manga, name, name),
++        chapterType: 'image',
++        picNum: index === 0 ? 3 : 2,
++      }))
++      const discovered = fixture.names.map((name) => ({
++        chapterName: name,
++        chapterPath: path.join(fixture.manga, name),
++        chapterType: 'img',
++        fileName: name,
++        isDirectory: true,
++      }))
++
++      const reconciled = reconcileSameNameNestedChapterPaths(
++        discovered,
++        existing,
++        (item) => item.chapterPath,
++        (stored) => stored,
++        (physical) => fs.statSync(physical).isDirectory()
++      )
++      assert.deepEqual(
++        reconciled.map((item) => item.chapterPath).sort(),
++        existing.map((item) => item.chapterPath).sort()
++      )
++
++      const plan = buildChapterSyncPlan(
++        reconciled,
++        existing,
++        (item) => item.chapterPath
++      )
++      assert.lengthOf(plan.newChapters, 0)
++      assert.lengthOf(plan.deletedChapters, 0)
++      assert.lengthOf(plan.existingMatches, 2)
++
++      const reverse = reconcileSameNameNestedChapterPaths(
++        existing.map((chapter) => ({
++          chapterName: chapter.chapterName,
++          chapterPath: path.join(fixture.manga, fixture.names[0]),
++          chapterType: 'img',
++          isDirectory: true,
++        })),
++        [existing[0]],
++        (item) => item.chapterPath,
++        (stored) => stored,
++        (physical) => fs.statSync(physical).isDirectory()
++      )
++      assert.equal(reverse[0].chapterPath, existing[0].chapterPath)
++    } finally {
++      fs.rmSync(fixture.root, { recursive: true, force: true })
++    }
++  })
++})

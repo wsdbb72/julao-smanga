@@ -128,6 +128,8 @@ jobs:
           node --check scripts/ci-verify-issue26.mjs
           node --check scripts/ci-verify-issue27.mjs
           node --check scripts/ci-verify-issue28.mjs
+          node --check scripts/ci-verify-issue29.mjs
+          node --check scripts/ci-verify-issue30.mjs
           node --check scripts/ci-verify-mysql-issue28.mjs
           for file in docker-compose.yml docker-compose-pgsql.yml; do
             SMANGA_DB_PASSWORD='ci-generated-password' docker compose -f "$file" config --format json > "/tmp/${file}.json"
@@ -241,6 +243,7 @@ jobs:
             test -f /app/adonis/app/services/compress_cleanup_service.js
             test -f /app/adonis/app/services/queue/queue_failure_handlers.js
             test -f /app/adonis/app/services/scan/scan_chapter_plan.js
+            test -f /app/adonis/app/services/scan/scan_chapter_reconcile.js
             test -f /app/adonis/app/services/scan/scan_dispatch_service.js
             command -v pdfinfo >/dev/null
 
@@ -330,6 +333,24 @@ jobs:
             -v "$PWD/scripts/ci-verify-issue28.mjs:/app/adonis/ci-verify-issue28.mjs:ro" \
             --entrypoint node \
             "$TAG" /app/adonis/ci-verify-issue28.mjs
+
+      - name: Verify Issue #29 large archive streaming support inside image
+        run: |
+          set -euo pipefail
+          TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
+          docker run --rm \
+            -v "$PWD/scripts/ci-verify-issue29.mjs:/app/adonis/ci-verify-issue29.mjs:ro" \
+            --entrypoint node \
+            "$TAG" /app/adonis/ci-verify-issue29.mjs
+
+      - name: Verify Issue #30 same-name nested directory scan recovery inside image
+        run: |
+          set -euo pipefail
+          TAG="smanga-nodejs:ci-${GITHUB_SHA::12}"
+          docker run --rm \
+            -v "$PWD/scripts/ci-verify-issue30.mjs:/app/adonis/ci-verify-issue30.mjs:ro" \
+            --entrypoint node \
+            "$TAG" /app/adonis/ci-verify-issue30.mjs
 
       - name: Test PostgreSQL special-character password startup
         run: |
