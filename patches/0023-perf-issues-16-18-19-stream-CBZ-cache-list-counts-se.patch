@@ -1,0 +1,984 @@
+From a2779341c0e4b16ddc1f0626a3fe06bc161824e6 Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 02:12:36 +0800
+Subject: [PATCH] perf(issues-16,18,19): stream CBZ, cache list counts, search
+ OPDS tags
+
+---
+ app/controllers/collects_controller.ts |  28 +++-
+ app/controllers/media_controller.ts    |  55 +++++--
+ app/controllers/opds_controller.ts     |  64 +++++---
+ app/services/count_cache_service.ts    | 143 +++++++++++++++++
+ app/utils/opds.ts                      |  16 ++
+ app/utils/streaming_zip.ts             | 214 +++++++++++++++++++++++++
+ tests/unit/count_cache.spec.ts         |  82 ++++++++++
+ tests/unit/opds_utils.spec.ts          |  13 ++
+ tests/unit/streaming_zip.spec.ts       |  81 ++++++++++
+ 9 files changed, 656 insertions(+), 40 deletions(-)
+ create mode 100644 app/services/count_cache_service.ts
+ create mode 100644 app/utils/streaming_zip.ts
+ create mode 100644 tests/unit/count_cache.spec.ts
+ create mode 100644 tests/unit/streaming_zip.spec.ts
+
+diff --git a/app/controllers/collects_controller.ts b/app/controllers/collects_controller.ts
+index 751b7e5..f5fd23b 100644
+--- a/app/controllers/collects_controller.ts
++++ b/app/controllers/collects_controller.ts
+@@ -4,6 +4,7 @@ import prisma from '#start/prisma'
+ import type { Prisma, PrismaClient } from '@prisma/client'
+ import { order_params } from '#utils/index'
+ import { resolveLibraryFiles } from '#services/library_file_response'
++import { cached_count, clear_count_cache } from '#services/count_cache_service'
+ import {
+   listCollectValidator,
+   batchCollectValidator,
+@@ -18,6 +19,13 @@ import {
+   isCollectChapterParamValidator,
+ } from '#validators/collect'
+ 
++function invalidate_collect_counts(...dbs: PrismaClient[]) {
++  for (const db of new Set(dbs)) {
++    clear_count_cache(db, 'api:collect:count:')
++    clear_count_cache(db, 'opds:collects:')
++  }
++}
++
+ function collectionOrder(order: string | undefined, kind: 'manga' | 'chapter'): Prisma.collectOrderByWithRelationInput[] {
+   const primary = order_params(order || '', kind)
+   return [
+@@ -73,7 +81,11 @@ export default class CollectsController {
+           },
+         },
+       }),
+-      pagination ? this.db.collect.count({ where }) : undefined,
++      pagination
++        ? cached_count(`api:collect:count:manga:${userId}`, () => this.db.collect.count({ where }), {
++            scope: this.db,
++          })
++        : undefined,
+     ])
+     const count = total ?? list.length
+     if (!list.length) return response.json({ code: 200, message: '', list, count })
+@@ -144,7 +156,11 @@ export default class CollectsController {
+           },
+         },
+       }),
+-      pagination ? this.db.collect.count({ where }) : undefined,
++      pagination
++        ? cached_count(`api:collect:count:chapter:${userId}`, () => this.db.collect.count({ where }), {
++            scope: this.db,
++          })
++        : undefined,
+     ])
+     const count = total ?? list.length
+     if (!list.length) return response.json({ code: 200, message: '', list, count })
+@@ -182,6 +198,7 @@ export default class CollectsController {
+ 
+     if (existing) {
+       const deleted = await prisma.collect.delete({ where: { collectId: existing.collectId } })
++      invalidate_collect_counts(this.db, prisma)
+       return response.json({ code: 200, message: '取消收藏成功', data: deleted })
+     } else {
+       const collect = await prisma.collect.create({
+@@ -193,6 +210,7 @@ export default class CollectsController {
+           mangaName,
+         } as any,
+       })
++      invalidate_collect_counts(this.db, prisma)
+ 
+       return response.json({ code: 200, message: '收藏成功', data: collect })
+     }
+@@ -211,6 +229,7 @@ export default class CollectsController {
+ 
+     if (existing) {
+       const deleted = await prisma.collect.delete({ where: { collectId: existing.collectId } })
++      invalidate_collect_counts(this.db, prisma)
+       return response.json({ code: 200, message: '取消收藏成功', data: deleted })
+     } else {
+       const collect = await prisma.collect.create({
+@@ -224,6 +243,7 @@ export default class CollectsController {
+           chapterName,
+         } as any,
+       })
++      invalidate_collect_counts(this.db, prisma)
+ 
+       return response.json({ code: 200, message: '收藏成功', data: collect })
+     }
+@@ -233,6 +253,7 @@ export default class CollectsController {
+     const { userId } = request as any
+     const data = await createCollectValidator.validate(request.all())
+     const collect = await prisma.collect.create({ data: { ...data, userId } as any })
++    invalidate_collect_counts(this.db, prisma)
+ 
+     return response.json({ code: 200, message: '新增成功', data: collect })
+   }
+@@ -261,6 +282,7 @@ export default class CollectsController {
+       where: { collectId },
+       data,
+     })
++    invalidate_collect_counts(this.db, prisma)
+     return response.json({ code: 200, message: '更新成功', data: collect })
+   }
+ 
+@@ -297,6 +319,7 @@ export default class CollectsController {
+     }
+ 
+     const collect = await prisma.collect.delete({ where: { collectId } })
++    invalidate_collect_counts(this.db, prisma)
+     return response.json({ code: 200, message: '删除成功', data: collect })
+   }
+ 
+@@ -306,6 +329,7 @@ export default class CollectsController {
+     const data = await prisma.collect.deleteMany({
+       where: { userId, collectId: { in: collectIds } },
+     })
++    invalidate_collect_counts(this.db, prisma)
+     return response.json({ code: 200, data })
+   }
+ }
+diff --git a/app/controllers/media_controller.ts b/app/controllers/media_controller.ts
+index 45f42be..63d0009 100644
+--- a/app/controllers/media_controller.ts
++++ b/app/controllers/media_controller.ts
+@@ -5,6 +5,7 @@ import { TaskPriority } from '#type/index'
+ import { addTask } from '#services/queue_service'
+ import { enqueueScopedMetadataRefresh } from '#services/batch_manga_metadata_service'
+ import { activePath } from '#services/library_visibility'
++import { cached_count, cached_counts } from '#services/count_cache_service'
+ import { deleteFileRequested } from '#services/physical_delete_service'
+ import {
+   hideLibraryContainer,
+@@ -58,27 +59,57 @@ export default class MediaController {
+       ...(page && pageSize && { skip: (page - 1) * pageSize, take: pageSize }),
+       where,
+     }
++    const scopeKey = isAdmin
++      ? 'all'
++      : mediaPermissons
++          .map((item) => Number(item.mediaId))
++          .filter((id) => Number.isSafeInteger(id) && id > 0)
++          .sort((a, b) => a - b)
++          .join(',')
++    const archiveKey = archived ? 'archived' : 'active'
+ 
+     const [list, count] = await Promise.all([
+       prisma.media.findMany({
+         ...queryParams,
+         orderBy: { mediaId: 'desc' },
+-        include: {
+-          _count: {
+-            select: { mangas: { where: { deleteFlag: 0, path: { deleteFlag: 0 } } } },
+-          },
+-        },
+       }),
+-      prisma.media.count({ where }),
++      cached_count(
++        `api:media:count:${archiveKey}:${scopeKey}`,
++        () => prisma.media.count({ where }),
++        { scope: prisma }
++      ),
+     ])
+ 
+-    // 将 Prisma 的 _count 映射为 mangaCount 字段
++    // 每库漫画数走短 TTL 缓存；冷启动时用一次 groupBy 批量填充缺失项（Issue #18）。
++    const mangaCountMap = await cached_counts(
++      list.map((media) => `api:media:mangas:${media.mediaId}`),
++      async (missingKeys) => {
++        const ids = missingKeys
++          .map((key) => Number(key.split(':').pop()))
++          .filter((id) => Number.isSafeInteger(id) && id > 0)
++        if (!ids.length) return new Map()
++        const rows = await prisma.manga.groupBy({
++          by: ['mediaId'],
++          where: { mediaId: { in: ids }, deleteFlag: 0, path: { deleteFlag: 0 } },
++          _count: { mangaId: true },
++        })
++        return new Map(rows.map((row) => [`api:media:mangas:${row.mediaId}`, row._count.mangaId]))
++      },
++      { scope: prisma }
++    )
++
++    // 将缓存中的统计映射为 mangaCount 字段
+     const availability = await mediaAvailability(list.map(media => media.mediaId))
+-    const mappedList = list.map((m) => ({
+-      ...m,
+-      mangaCount: m._count?.mangas ?? 0,
+-      availability: availability.get(m.mediaId),
+-    }))
++    const mappedList = list.map((m) => {
++      const mangaCount = mangaCountMap.get(`api:media:mangas:${m.mediaId}`) ?? 0
++      return {
++        ...m,
++        mangaCount,
++        // 保留原 Prisma include 响应结构，避免已有 API 调用方读取 _count 时回归。
++        _count: { mangas: mangaCount },
++        availability: availability.get(m.mediaId),
++      }
++    })
+ 
+     return response.json({ code: 200, message: '', list: mappedList, count })
+   }
+diff --git a/app/controllers/opds_controller.ts b/app/controllers/opds_controller.ts
+index d0d8b60..66c2d33 100644
+--- a/app/controllers/opds_controller.ts
++++ b/app/controllers/opds_controller.ts
+@@ -18,7 +18,6 @@ import prisma from '#start/prisma'
+ import { Prisma } from '@prisma/client'
+ import * as fs from 'fs'
+ import * as path from 'path'
+-import { createRequire } from 'module'
+ import {
+   OPDS_NAV_TYPE,
+   OPDS_ACQ_TYPE,
+@@ -31,6 +30,7 @@ import {
+   image_mime,
+   opds_base_url,
+   opds_url,
++  opds_search_conditions,
+   render_feed,
+   render_entry,
+   xml_escape,
+@@ -41,6 +41,8 @@ import { is_img, get_config } from '#utils/index'
+ import { mark_module_loaded, record_first_request_phase } from '#utils/request_timing'
+ import { resolveLibraryFileRecord } from '#services/library_file_response'
+ import { getPseThumbnail } from '#services/pse_cache_service'
++import { cached_count } from '#services/count_cache_service'
++import { create_streaming_zip_stream, prepare_streaming_zip_entries } from '#utils/streaming_zip'
+ import { if_none_match_matches, strong_etag } from '#utils/http_etag'
+ import {
+   authorizeImageFile,
+@@ -131,6 +133,16 @@ function user_can_access_media(user: any, mediaId: number): boolean {
+   return ids.includes(mediaId)
+ }
+ 
++/** 把用户的媒体可见范围编码进缓存 key，避免权限变化后复用旧计数。 */
++function media_scope_cache_key(user: any) {
++  if (user?.role === 'admin' || user?.mediaPermit === 'all') return 'all'
++  const ids = (user?.mediaPermissons || [])
++    .map((item: any) => Number(item?.mediaId))
++    .filter((id: number) => Number.isSafeInteger(id) && id > 0)
++    .sort((a: number, b: number) => a - b)
++  return ids.join(',')
++}
++
+ type OpdsLatestFilterIds = { mediaIds: number[]; pathIds: number[] }
+ 
+ /**
+@@ -385,7 +397,7 @@ export default class OpdsController {
+           id: opds_url(base, '/opds/search?q={searchTerms}'),
+           title: '搜索',
+           updated: now,
+-          summary: '在漫画标题中搜索',
++          summary: '搜索漫画（标题/作者/标签）',
+           links: [
+             {
+               rel: 'search',
+@@ -424,7 +436,7 @@ export default class OpdsController {
+     )
+   }
+ 
+-  /** 搜索漫画 (按 title / mangaName / subTitle / author 模糊) */
++  /** 搜索漫画 (按 title / mangaName / subTitle / author / 标签名模糊) */
+   public async search({ request, response }: HttpContext) {
+     const base = opds_base_url(request)
+     const user = (request as any).user
+@@ -439,12 +451,7 @@ export default class OpdsController {
+       const baseWhere: any = {
+         ...activeManga,
+         ...media_where_for_user(user),
+-        OR: [
+-          { mangaName: { contains: q } },
+-          { title: { contains: q } },
+-          { subTitle: { contains: q } },
+-          { author: { contains: q } },
+-        ],
++        OR: opds_search_conditions(q),
+       }
+       const [list, total] = await Promise.all([
+         prisma.manga.findMany({
+@@ -556,7 +563,11 @@ export default class OpdsController {
+         orderBy: { updateTime: 'desc' },
+         include: { manga: true },
+       }),
+-      prisma.collect.count({ where }),
++      cached_count(
++        `opds:collects:${userId}:${media_scope_cache_key(user)}`,
++        () => prisma.collect.count({ where }),
++        { scope: prisma }
++      ),
+     ])
+ 
+     // 过滤掉无权限访问的媒体 (避免共享账号泄露)
+@@ -638,7 +649,9 @@ export default class OpdsController {
+     const page = positive_page(request.input('page', 1))
+     const skip = (page - 1) * ps
+ 
+-    const where = { mediaId, ...activeManga }
++    // media 已在上方校验存在且未删除，因此列表/计数只需过滤漫画自身与 path 的删除标记，
++    // 少一次 media 关联 join；计数使用短 TTL 缓存（Issue #18）。
++    const where = { mediaId, deleteFlag: 0, path: { deleteFlag: 0 } }
+     const [list, count] = await Promise.all([
+       prisma.manga.findMany({
+         where,
+@@ -646,7 +659,9 @@ export default class OpdsController {
+         take: ps,
+         orderBy: { mangaName: 'asc' },
+       }),
+-      prisma.manga.count({ where }),
++      cached_count(`opds:library:${mediaId}:mangas`, () => prisma.manga.count({ where }), {
++        scope: prisma,
++      }),
+     ])
+ 
+     const entries: OpdsEntry[] = list.map((m: any) => {
+@@ -953,8 +968,8 @@ export default class OpdsController {
+ 
+   /**
+    * 将图片目录型章节即时打包为 CBZ 输出.
+-   * 采用 adm-zip 在内存构建 (单章节通常 < 200MB, 可接受).
+-   * 如果未来遇到超大章节, 可替换为 archiver 真流式实现.
++   * 使用流式 ZIP 写入器逐张图片输出（Issue #16），内存占用与单张图片大小相关，
++   * 不再把整个章节一次性放进内存。图片本身已压缩，ZIP 条目采用 STORE。
+    */
+   private async stream_directory_as_cbz(
+     response: any,
+@@ -968,22 +983,18 @@ export default class OpdsController {
+       return response.status(404).send('no images in chapter')
+     }
+ 
+-    // adm-zip 只在目录型章节下载时按需加载，避免首个 OPDS 请求加载压缩库。
+-    const AdmZip = createRequire(import.meta.url)('adm-zip')
+-    const zip = new AdmZip()
+     // 按自然顺序补零, 保证阅读器按文件名排序时图片顺序稳定
+     const pad = Math.max(3, String(imgs.length).length)
+-    imgs.forEach((img, idx) => {
++    const entries = imgs.map((img, idx) => {
+       const ext = path.extname(img) || '.jpg'
+       const entryName = `${String(idx + 1).padStart(pad, '0')}${ext}`
+-      try {
+-        zip.addLocalFile(img, '', entryName)
+-      } catch (e) {
+-        // 单个文件失败不影响整体, 忽略
+-      }
++      return { name: entryName, path: img }
+     })
++    const prepared = await prepare_streaming_zip_entries(entries)
++    if (!prepared.length) {
++      return response.status(404).send('no images in chapter')
++    }
+ 
+-    const buffer: Buffer = zip.toBuffer()
+     const safeName = (chapter.chapterName || `chapter_${chapter.chapterId}`).replace(
+       /[\\/:*?"<>|]/g,
+       '_'
+@@ -994,8 +1005,9 @@ export default class OpdsController {
+       'Content-Disposition',
+       `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`
+     )
+-    response.header('Content-Length', String(buffer.byteLength))
+-    return response.send(buffer)
++    response.header('X-Content-Type-Options', 'nosniff')
++    response.stream(create_streaming_zip_stream(prepared))
++    return response
+   }
+ 
+   /** 漫画封面 */
+diff --git a/app/services/count_cache_service.ts b/app/services/count_cache_service.ts
+new file mode 100644
+index 0000000..3970604
+--- /dev/null
++++ b/app/services/count_cache_service.ts
+@@ -0,0 +1,143 @@
++/**
++ * 轻量短 TTL 的计数缓存（Issue #18）。
++ *
++ * 用于 collects / libraries 等列表的总数统计，避免每次请求都对大表做实时 COUNT。
++ * 设计要点：
++ * - 默认 TTL 10s，扫描/收藏等写入后最多短暂陈旧，不改变列表本身数据；
++ * - WeakMap 按 Prisma Client 实例隔离缓存，测试注入不同数据库不会串数据；
++ * - 单键并发去重（in-flight dedupe），缓存失败不写入；
++ * - 可用 clear_count_cache 主动清理（前缀匹配）。
++ */
++type CacheEntry = {
++  value?: number
++  expiresAt: number
++  pending?: Promise<number>
++}
++
++export interface CountCacheOptions {
++  ttlMs?: number
++  scope?: object
++}
++
++const DEFAULT_TTL_MS = Math.max(
++  0,
++  Number.parseInt(process.env.SMANGA_COUNT_CACHE_TTL_MS || '', 10) || 10_000
++)
++const MAX_ENTRIES = 500
++const stores = new WeakMap<object, Map<string, CacheEntry>>()
++const fallbackStore = new Map<string, CacheEntry>()
++
++function store_for(scope?: object): Map<string, CacheEntry> {
++  if (!scope) return fallbackStore
++  let store = stores.get(scope)
++  if (!store) {
++    store = new Map()
++    stores.set(scope, store)
++  }
++  return store
++}
++
++function prune(store: Map<string, CacheEntry>) {
++  if (store.size <= MAX_ENTRIES) return
++  const now = Date.now()
++  for (const [key, entry] of store) {
++    if (entry.expiresAt <= now && !entry.pending) store.delete(key)
++  }
++  while (store.size > MAX_ENTRIES) {
++    const oldest = store.keys().next().value
++    if (oldest === undefined) break
++    store.delete(oldest)
++  }
++}
++
++export function default_count_cache_ttl_ms() {
++  return DEFAULT_TTL_MS
++}
++
++/**
++ * 读取/填充单个计数缓存。ttlMs <= 0 时直接实时查询，不缓存。
++ */
++export async function cached_count(
++  key: string,
++  loader: () => Promise<number>,
++  options: CountCacheOptions = {}
++): Promise<number> {
++  const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS
++  if (ttlMs <= 0) return loader()
++
++  const store = store_for(options.scope)
++  const now = Date.now()
++  const existing = store.get(key)
++  if (existing?.pending) return existing.pending
++  if (existing?.value !== undefined && existing.expiresAt > now) return existing.value
++
++  const pending = loader()
++    .then((value) => {
++      store.set(key, { value, expiresAt: Date.now() + ttlMs })
++      prune(store)
++      return value
++    })
++    .catch((error) => {
++      const current = store.get(key)
++      if (current?.pending === pending) store.delete(key)
++      throw error
++    })
++  store.set(key, { expiresAt: 0, pending })
++  return pending
++}
++
++/**
++ * 批量读取/回填计数缓存：命中的 key 不再访问数据库，miss 的 key 一次性交给
++ * loader 批量统计（例如 Prisma groupBy）。loader 未返回的 key 按 0 缓存。
++ */
++export async function cached_counts(
++  keys: string[],
++  loader: (missingKeys: string[]) => Promise<Map<string, number>>,
++  options: CountCacheOptions = {}
++): Promise<Map<string, number>> {
++  const unique = [...new Set(keys)]
++  const result = new Map<string, number>()
++  if (!unique.length) return result
++
++  const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS
++  if (ttlMs <= 0) {
++    const loaded = await loader(unique)
++    for (const key of unique) result.set(key, loaded.get(key) ?? 0)
++    return result
++  }
++
++  const store = store_for(options.scope)
++  const now = Date.now()
++  const missing: string[] = []
++  for (const key of unique) {
++    const entry = store.get(key)
++    if (entry?.value !== undefined && entry.expiresAt > now) {
++      result.set(key, entry.value)
++    } else {
++      missing.push(key)
++    }
++  }
++  if (!missing.length) return result
++
++  const loaded = await loader(missing)
++  const expiresAt = Date.now() + ttlMs
++  for (const key of missing) {
++    const value = loaded.get(key) ?? 0
++    store.set(key, { value, expiresAt })
++    result.set(key, value)
++  }
++  prune(store)
++  return result
++}
++
++/** 清理计数缓存；不传 prefix 时清空整个 scope。 */
++export function clear_count_cache(scope?: object, prefix?: string) {
++  const store = store_for(scope)
++  if (!prefix) {
++    store.clear()
++    return
++  }
++  for (const key of [...store.keys()]) {
++    if (key.startsWith(prefix)) store.delete(key)
++  }
++}
+diff --git a/app/utils/opds.ts b/app/utils/opds.ts
+index c27f1cd..d0bdff3 100644
+--- a/app/utils/opds.ts
++++ b/app/utils/opds.ts
+@@ -331,3 +331,19 @@ export function opds_url(base: string, pathname: string): string {
+   if (!pathname.startsWith('/')) pathname = '/' + pathname
+   return base + pathname
+ }
++
++/**
++ * OPDS 搜索的 OR 条件：标题、漫画名、副标题、作者与标签名。
++ *
++ * 以纯对象返回，便于控制器直接传给 Prisma，也便于单元测试断言字段结构
++ * 而无需启动数据库。标签通过 mangaTag -> tag 关联做 EXISTS 子查询。
++ */
++export function opds_search_conditions(q: string) {
++  return [
++    { mangaName: { contains: q } },
++    { title: { contains: q } },
++    { subTitle: { contains: q } },
++    { author: { contains: q } },
++    { mangaTags: { some: { tag: { tagName: { contains: q } } } } },
++  ]
++}
+diff --git a/app/utils/streaming_zip.ts b/app/utils/streaming_zip.ts
+new file mode 100644
+index 0000000..44a470f
+--- /dev/null
++++ b/app/utils/streaming_zip.ts
+@@ -0,0 +1,214 @@
++/**
++ * 轻量流式 ZIP 写入器（Issue #16）。
++ *
++ * 目录型章节下载 CBZ 时，原实现用 AdmZip 在内存里打包整个章节，大章节会显著抬高
++ * 内存峰值。这里按 ZIP 规范逐文件流式输出：
++ * - 图片文件本身已压缩，统一使用 STORE（method 0），不做二次压缩；
++ * - 使用 Data Descriptor（bit 3）边读文件边计算 CRC32/大小，无需缓存整章；
++ * - 文件名使用 UTF-8（bit 11），并记录 Central Directory 与 EOCD；
++ * - 仅支持经典 ZIP（< 4 GiB、< 65535 个条目），超限时抛出明确错误。
++ *
++ * 返回的 Readable 逐块输出 ZIP 字节，可能高于单张图片大小，同时严格受下游
++ * backpressure 控制。读取某一文件失败时流会报错并由响应层销毁连接。
++ */
++import { createReadStream, promises as fsp } from 'node:fs'
++import { Readable } from 'node:stream'
++
++export interface StreamingZipEntryInput {
++  name: string
++  path: string
++}
++
++export interface PreparedZipEntry {
++  nameBytes: Buffer
++  path: string
++  size: number
++  mtimeMs: number
++}
++
++const ZIP_MAX_UINT32 = 0xffffffff
++const ZIP_MAX_ENTRIES = 0xffff
++const LOCAL_HEADER_SIZE = 30
++const CENTRAL_HEADER_SIZE = 46
++const DATA_DESCRIPTOR_SIZE = 16
++const EOCD_SIZE = 22
++const FLAGS = 0x0808 // bit 3: data descriptor; bit 11: UTF-8 file name
++const METHOD_STORE = 0
++
++const CRC_TABLE = (() => {
++  const table = new Uint32Array(256)
++  for (let n = 0; n < 256; n++) {
++    let c = n
++    for (let k = 0; k < 8; k++) {
++      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
++    }
++    table[n] = c >>> 0
++  }
++  return table
++})()
++
++/** 增量 CRC32：初始值传 0，逐块 update，得到的返回值即当前累计 CRC。 */
++export function crc32_update(crc: number, chunk: Uint8Array): number {
++  let value = (crc ^ 0xffffffff) >>> 0
++  for (let i = 0; i < chunk.length; i++) {
++    value = CRC_TABLE[(value ^ chunk[i]) & 0xff] ^ (value >>> 8)
++  }
++  return (value ^ 0xffffffff) >>> 0
++}
++
++function dos_date_time(mtimeMs: number) {
++  const date = Number.isFinite(mtimeMs) ? new Date(mtimeMs) : new Date(1980, 0, 1)
++  const safe = Number.isNaN(date.getTime()) ? new Date(1980, 0, 1) : date
++  const year = Math.min(2107, Math.max(1980, safe.getFullYear()))
++  const time =
++    (safe.getHours() << 11) | (safe.getMinutes() << 5) | (safe.getSeconds() >> 1)
++  const day = ((year - 1980) << 9) | ((safe.getMonth() + 1) << 5) | safe.getDate()
++  return { time, day }
++}
++
++function normalize_entry_name(name: string) {
++  return String(name || '')
++    .replace(/\\/g, '/')
++    .replace(/^\/+/, '')
++}
++
++/**
++ * 在发送响应头前检查待打包文件：只保留可读的普通文件并预计算长度上限。
++ * 返回空数组时由调用方返回 404。
++ */
++export async function prepare_streaming_zip_entries(
++  entries: StreamingZipEntryInput[]
++): Promise<PreparedZipEntry[]> {
++  const prepared: PreparedZipEntry[] = []
++  let totalSize = EOCD_SIZE
++
++  for (const entry of entries) {
++    if (prepared.length >= ZIP_MAX_ENTRIES) {
++      throw new Error(`CBZ 条目数超过经典 ZIP 上限 (${ZIP_MAX_ENTRIES})`)
++    }
++    let stat
++    try {
++      stat = await fsp.stat(entry.path)
++    } catch {
++      continue
++    }
++    if (!stat.isFile()) continue
++
++    const name = normalize_entry_name(entry.name)
++    const nameBytes = Buffer.from(name, 'utf8')
++    if (!nameBytes.length || nameBytes.length > 0xffff) continue
++    if (stat.size > ZIP_MAX_UINT32) {
++      throw new Error(`文件过大，无法写入经典 ZIP: ${name}`)
++    }
++
++    totalSize +=
++      LOCAL_HEADER_SIZE + nameBytes.length + stat.size + DATA_DESCRIPTOR_SIZE +
++      CENTRAL_HEADER_SIZE + nameBytes.length
++    if (totalSize > ZIP_MAX_UINT32) {
++      throw new Error('CBZ 总大小超过经典 ZIP 上限 (4 GiB)')
++    }
++
++    prepared.push({ nameBytes, path: entry.path, size: stat.size, mtimeMs: stat.mtimeMs })
++  }
++
++  return prepared
++}
++
++/**
++ * 创建流式 ZIP 输出流。调用前应先用 prepare_streaming_zip_entries 过滤/校验。
++ */
++export function create_streaming_zip_stream(entries: PreparedZipEntry[]): Readable {
++  if (entries.length > ZIP_MAX_ENTRIES) {
++    throw new Error(`CBZ 条目数超过经典 ZIP 上限 (${ZIP_MAX_ENTRIES})`)
++  }
++
++  async function* generate() {
++    const centralRecords: Buffer[] = []
++    let offset = 0
++    let centralSize = 0
++
++    for (let index = 0; index < entries.length; index++) {
++      const entry = entries[index]
++      const localOffset = offset
++      const { time, day } = dos_date_time(entry.mtimeMs)
++
++      const localHeader = Buffer.alloc(LOCAL_HEADER_SIZE)
++      localHeader.writeUInt32LE(0x04034b50, 0)
++      localHeader.writeUInt16LE(20, 4)
++      localHeader.writeUInt16LE(FLAGS, 6)
++      localHeader.writeUInt16LE(METHOD_STORE, 8)
++      localHeader.writeUInt16LE(time, 10)
++      localHeader.writeUInt16LE(day, 12)
++      localHeader.writeUInt32LE(0, 14) // crc32，写入 data descriptor
++      localHeader.writeUInt32LE(0, 18) // compressed size
++      localHeader.writeUInt32LE(0, 22) // uncompressed size
++      localHeader.writeUInt16LE(entry.nameBytes.length, 26)
++      localHeader.writeUInt16LE(0, 28)
++      yield localHeader
++      yield entry.nameBytes
++      offset += LOCAL_HEADER_SIZE + entry.nameBytes.length
++
++      let crc = 0
++      let fileSize = 0
++      const fileStream = createReadStream(entry.path, { highWaterMark: 64 * 1024 })
++      try {
++        for await (const chunk of fileStream) {
++          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
++          crc = crc32_update(crc, buffer)
++          fileSize += buffer.length
++          if (fileSize > ZIP_MAX_UINT32 || offset + buffer.length > ZIP_MAX_UINT32) {
++            throw new Error('CBZ 总大小超过经典 ZIP 上限 (4 GiB)')
++          }
++          offset += buffer.length
++          yield buffer
++        }
++      } finally {
++        fileStream.destroy()
++      }
++
++      const descriptor = Buffer.alloc(DATA_DESCRIPTOR_SIZE)
++      descriptor.writeUInt32LE(0x08074b50, 0)
++      descriptor.writeUInt32LE(crc >>> 0, 4)
++      descriptor.writeUInt32LE(fileSize >>> 0, 8)
++      descriptor.writeUInt32LE(fileSize >>> 0, 12)
++      yield descriptor
++      offset += DATA_DESCRIPTOR_SIZE
++
++      const centralHeader = Buffer.alloc(CENTRAL_HEADER_SIZE)
++      centralHeader.writeUInt32LE(0x02014b50, 0)
++      centralHeader.writeUInt16LE(20, 4)
++      centralHeader.writeUInt16LE(20, 6)
++      centralHeader.writeUInt16LE(FLAGS, 8)
++      centralHeader.writeUInt16LE(METHOD_STORE, 10)
++      centralHeader.writeUInt16LE(time, 12)
++      centralHeader.writeUInt16LE(day, 14)
++      centralHeader.writeUInt32LE(crc >>> 0, 16)
++      centralHeader.writeUInt32LE(fileSize >>> 0, 20)
++      centralHeader.writeUInt32LE(fileSize >>> 0, 24)
++      centralHeader.writeUInt16LE(entry.nameBytes.length, 28)
++      centralHeader.writeUInt16LE(0, 30)
++      centralHeader.writeUInt16LE(0, 32)
++      centralHeader.writeUInt16LE(0, 34)
++      centralHeader.writeUInt16LE(0, 36)
++      centralHeader.writeUInt32LE(0, 38)
++      centralHeader.writeUInt32LE(localOffset >>> 0, 42)
++      centralRecords.push(centralHeader, entry.nameBytes)
++      centralSize += CENTRAL_HEADER_SIZE + entry.nameBytes.length
++    }
++
++    for (const record of centralRecords) yield record
++
++    const eocd = Buffer.alloc(EOCD_SIZE)
++    eocd.writeUInt32LE(0x06054b50, 0)
++    eocd.writeUInt16LE(0, 4)
++    eocd.writeUInt16LE(0, 6)
++    eocd.writeUInt16LE(entries.length, 8)
++    eocd.writeUInt16LE(entries.length, 10)
++    eocd.writeUInt32LE(centralSize >>> 0, 12)
++    eocd.writeUInt32LE(offset >>> 0, 16)
++    eocd.writeUInt16LE(0, 20)
++    yield eocd
++  }
++
++  return Readable.from(generate())
++}
+diff --git a/tests/unit/count_cache.spec.ts b/tests/unit/count_cache.spec.ts
+new file mode 100644
+index 0000000..e960745
+--- /dev/null
++++ b/tests/unit/count_cache.spec.ts
+@@ -0,0 +1,82 @@
++import { test } from '@japa/runner'
++import {
++  cached_count,
++  cached_counts,
++  clear_count_cache,
++  default_count_cache_ttl_ms,
++} from '#services/count_cache_service'
++
++test.group('count cache service', () => {
++  test('caches a count within TTL, dedupes concurrent misses, and expires afterwards', async ({ assert }) => {
++    const scope = {}
++    let calls = 0
++    const loader = async () => {
++      calls++
++      await new Promise((resolve) => setTimeout(resolve, 10))
++      return 42
++    }
++
++    const [a, b] = await Promise.all([
++      cached_count('list:a', loader, { scope, ttlMs: 30 }),
++      cached_count('list:a', loader, { scope, ttlMs: 30 }),
++    ])
++    assert.equal(a, 42)
++    assert.equal(b, 42)
++    assert.equal(calls, 1)
++
++    assert.equal(await cached_count('list:a', loader, { scope, ttlMs: 30 }), 42)
++    assert.equal(calls, 1)
++
++    await new Promise((resolve) => setTimeout(resolve, 40))
++    assert.equal(await cached_count('list:a', loader, { scope, ttlMs: 30 }), 42)
++    assert.equal(calls, 2)
++  })
++
++  test('does not cache failures and bypasses cache when ttl is zero', async ({ assert }) => {
++    const scope = {}
++    let attempts = 0
++    const flaky = async () => {
++      attempts++
++      if (attempts === 1) throw new Error('db unavailable')
++      return 7
++    }
++    await assert.rejects(() => cached_count('flaky', flaky, { scope, ttlMs: 1000 }), /db unavailable/)
++    assert.equal(await cached_count('flaky', flaky, { scope, ttlMs: 1000 }), 7)
++    assert.equal(attempts, 2)
++
++    let liveCalls = 0
++    const live = async () => ++liveCalls
++    assert.equal(await cached_count('live', live, { scope, ttlMs: 0 }), 1)
++    assert.equal(await cached_count('live', live, { scope, ttlMs: 0 }), 2)
++    assert.equal(liveCalls, 2)
++  })
++
++  test('caches batches, only loads missing keys, isolates scopes, and supports prefix clear', async ({ assert }) => {
++    const scopeA = {}
++    const scopeB = {}
++    const batchCalls: string[][] = []
++    const loader = async (missing: string[]) => {
++      batchCalls.push([...missing])
++      return new Map(missing.map((key) => [key, Number(key.split(':').pop()) * 10]))
++    }
++
++    const first = await cached_counts(['m:1', 'm:2'], loader, { scope: scopeA, ttlMs: 1000 })
++    assert.deepEqual([...first.entries()].sort(), [['m:1', 10], ['m:2', 20]])
++    assert.deepEqual(batchCalls, [['m:1', 'm:2']])
++
++    const second = await cached_counts(['m:2', 'm:3'], loader, { scope: scopeA, ttlMs: 1000 })
++    assert.deepEqual([...second.entries()].sort(), [['m:2', 20], ['m:3', 30]])
++    assert.deepEqual(batchCalls[1], ['m:3'])
++
++    await cached_counts(['m:1'], loader, { scope: scopeB, ttlMs: 1000 })
++    assert.deepEqual(batchCalls[2], ['m:1'])
++
++    clear_count_cache(scopeA, 'm:')
++    await cached_counts(['m:2'], loader, { scope: scopeA, ttlMs: 1000 })
++    assert.deepEqual(batchCalls[3], ['m:2'])
++  })
++
++  test('default ttl is positive', ({ assert }) => {
++    assert.isAbove(default_count_cache_ttl_ms(), 0)
++  })
++})
+diff --git a/tests/unit/opds_utils.spec.ts b/tests/unit/opds_utils.spec.ts
+index 65d0ea8..bdb09f8 100644
+--- a/tests/unit/opds_utils.spec.ts
++++ b/tests/unit/opds_utils.spec.ts
+@@ -6,6 +6,7 @@ import {
+   image_mime,
+   latest_updated,
+   OPDS_FALLBACK_UPDATED,
++  opds_search_conditions,
+   opds_url,
+   render_feed,
+   xml_escape,
+@@ -23,6 +24,18 @@ test.group('OPDS feed/XML utilities', () => {
+     assert.equal(atom_date(new Date(NaN)), '1970-01-01T00:00:00.000Z')
+   })
+ 
++  test('OPDS search matches tags in addition to title/name/subtitle/author', ({ assert }) => {
++    const conditions = opds_search_conditions('奇幻') as any[]
++    assert.lengthOf(conditions, 5)
++    assert.deepEqual(conditions[0], { mangaName: { contains: '奇幻' } })
++    assert.deepEqual(conditions[1], { title: { contains: '奇幻' } })
++    assert.deepEqual(conditions[2], { subTitle: { contains: '奇幻' } })
++    assert.deepEqual(conditions[3], { author: { contains: '奇幻' } })
++    assert.deepEqual(conditions[4], {
++      mangaTags: { some: { tag: { tagName: { contains: '奇幻' } } } },
++    })
++  })
++
+   test('renders stable feeds for ETag / conditional requests', ({ assert }) => {
+     assert.equal(latest_updated([]), OPDS_FALLBACK_UPDATED)
+     assert.equal(latest_updated(undefined), OPDS_FALLBACK_UPDATED)
+diff --git a/tests/unit/streaming_zip.spec.ts b/tests/unit/streaming_zip.spec.ts
+new file mode 100644
+index 0000000..ea733d8
+--- /dev/null
++++ b/tests/unit/streaming_zip.spec.ts
+@@ -0,0 +1,81 @@
++import { mkdtemp, rm, writeFile } from 'node:fs/promises'
++import { tmpdir } from 'node:os'
++import path from 'node:path'
++import { createRequire } from 'node:module'
++import { test } from '@japa/runner'
++import {
++  crc32_update,
++  create_streaming_zip_stream,
++  prepare_streaming_zip_entries,
++} from '#utils/streaming_zip'
++
++const require = createRequire(import.meta.url)
++const AdmZip = require('adm-zip')
++const zlib = require('node:zlib')
++
++test.group('streaming ZIP writer (CBZ)', () => {
++  test('streams files into a valid ZIP with matching bytes and UTF-8 names', async ({ assert }) => {
++    const dir = await mkdtemp(path.join(tmpdir(), 'smanga-stream-zip-'))
++    try {
++      const big = Buffer.alloc(200 * 1024)
++      for (let i = 0; i < big.length; i++) big[i] = (i * 31) & 0xff
++      const cover = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46])
++      const p1 = path.join(dir, 'a.bin')
++      const p2 = path.join(dir, 'b.jpg')
++      await writeFile(p1, big)
++      await writeFile(p2, cover)
++
++      const prepared = await prepare_streaming_zip_entries([
++        { name: '001.bin', path: p1 },
++        { name: '002-封面.jpg', path: p2 },
++        { name: 'missing.jpg', path: path.join(dir, 'nope.jpg') },
++      ])
++      assert.lengthOf(prepared, 2)
++
++      const chunks: Buffer[] = []
++      let maxChunk = 0
++      for await (const chunk of create_streaming_zip_stream(prepared)) {
++        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
++        maxChunk = Math.max(maxChunk, buffer.length)
++        chunks.push(buffer)
++      }
++      assert.isAtMost(maxChunk, 64 * 1024, 'must stream file data instead of buffering whole chapter')
++
++      const zipBuffer = Buffer.concat(chunks)
++      assert.equal(zipBuffer.readUInt32LE(0), 0x04034b50)
++      const zip = new AdmZip(zipBuffer)
++      const names = zip
++        .getEntries()
++        .map((entry: any) => entry.entryName)
++        .sort()
++      assert.deepEqual(names, ['001.bin', '002-封面.jpg'])
++      assert.isTrue(zip.readFile('001.bin').equals(big))
++      assert.isTrue(zip.readFile('002-封面.jpg').equals(cover))
++
++      const eocdOffset = zipBuffer.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]))
++      assert.isAtLeast(eocdOffset, 0)
++      assert.equal(zipBuffer.readUInt16LE(eocdOffset + 10), 2)
++    } finally {
++      await rm(dir, { recursive: true, force: true })
++    }
++  })
++
++  test('computes standard CRC32 values', ({ assert }) => {
++    const empty = crc32_update(0, Buffer.alloc(0))
++    assert.equal(empty, 0)
++    const once = crc32_update(0, Buffer.from('123456789'))
++    assert.equal(once, 0xcbf43926)
++    const split = crc32_update(crc32_update(0, Buffer.from('1234')), Buffer.from('56789'))
++    assert.equal(split, once)
++    assert.equal(zlib.crc32 ? zlib.crc32(Buffer.from('123456789')) : once, once)
++  })
++
++  test('handles an empty archive safely', async ({ assert }) => {
++    const chunks: Buffer[] = []
++    for await (const chunk of create_streaming_zip_stream([])) chunks.push(Buffer.from(chunk))
++    const zipBuffer = Buffer.concat(chunks)
++    assert.equal(zipBuffer.length, 22)
++    assert.equal(zipBuffer.readUInt32LE(0), 0x06054b50)
++    assert.equal(zipBuffer.readUInt16LE(10), 0)
++  })
++})

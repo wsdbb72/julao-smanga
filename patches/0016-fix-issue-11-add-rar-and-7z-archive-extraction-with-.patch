@@ -1,0 +1,316 @@
+From 678108a84ba4ff11e6bb8c0f0c38806946c83eea Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 06:02:00 +0800
+Subject: [PATCH] fix(issue-11): add rar and 7z archive extraction with clear
+ errors
+
+---
+ app/controllers/chapters_controller.ts    | 43 +++++++++++++++-
+ app/services/chapter_archive_service.ts   | 60 +++++++++++++++++++++++
+ app/services/compress_chapter_job.ts      | 24 ++++-----
+ app/services/media_file_access_service.ts | 43 ++++++++++++----
+ 4 files changed, 143 insertions(+), 27 deletions(-)
+ create mode 100644 app/services/chapter_archive_service.ts
+
+diff --git a/app/controllers/chapters_controller.ts b/app/controllers/chapters_controller.ts
+index 175e3f5..5243bfd 100644
+--- a/app/controllers/chapters_controller.ts
++++ b/app/controllers/chapters_controller.ts
+@@ -8,11 +8,15 @@ import { TaskPriority } from '#type/index'
+ import { addTask } from '#services/queue_service'
+ import { deleteFileRequested } from '#services/physical_delete_service'
+ import { submitLibraryDeletion } from '#services/library_delete_service'
+-import { unzipFile } from '#utils/unzip'
+ import { resolveLibraryFileRecord, resolveLibraryFiles } from '#services/library_file_response'
+ import { resolveReadableSource, type ResourceAvailability } from '#services/library_availability_service'
+ import { listChapterImages } from '#services/media_file_access_service'
+ import { isDirectoryChapterType } from '#utils/archive_types'
++import {
++  extract_chapter_archive,
++  is_extractable_archive_type,
++  UnsupportedArchiveTypeError,
++} from '#services/chapter_archive_service'
+ import {
+   LibraryPathError,
+   LibraryPathContext,
+@@ -293,6 +297,14 @@ export default class ChaptersController {
+         data: images,
+         status: 'compressed',
+       }
++    } else if (!is_extractable_archive_type(chapter.chapterType)) {
++      // 明确告知调用方暂不支持的类型，避免落入 unzipFile 抛出 500 堆栈。
++      return response.status(415).json({
++        code: 415,
++        message: `暂不支持该章节格式（${chapter.chapterType || 'unknown'}）`,
++        data: [],
++        status: 'unsupported',
++      })
+     } else if (!compress && get_config().compress.sync) {
+       // 同步解压缩
+       const compressPath = path.join(path_compress(), `smanga_chapter_${chapter.chapterId}`)
+@@ -326,7 +338,34 @@ export default class ChaptersController {
+ 
+           return response.json(imagesResponse)
+         })
+-      await unzipFile(chapterPath, compressPath)
++      try {
++        // 避免上一次失败残留的半成品目录影响结果。
++        if (fs.existsSync(compressPath)) {
++          fs.rmSync(compressPath, { recursive: true, force: true })
++        }
++        await extract_chapter_archive(chapter.chapterType, chapterPath, compressPath)
++      } catch (error) {
++        await prisma.compress.delete({ where: { chapterId: chapter.chapterId } }).catch(() => {})
++        try {
++          if (fs.existsSync(compressPath)) fs.rmSync(compressPath, { recursive: true, force: true })
++        } catch {
++          // ignore cleanup failures
++        }
++        console.error(
++          `[chapter-images] 解压失败 chapterId=${chapter.chapterId} type=${chapter.chapterType}:`,
++          error instanceof Error ? error.message : error
++        )
++        const status = error instanceof UnsupportedArchiveTypeError ? 415 : 422
++        return response.status(status).json({
++          code: status,
++          message:
++            status === 415
++              ? `暂不支持该章节格式（${chapter.chapterType || 'unknown'}）`
++              : '章节压缩文件解压失败（格式不受支持或文件损坏）',
++          data: [],
++          status: 'failed',
++        })
++      }
+       // 解压完成后更新状态
+       await prisma.compress.update({
+         where: { chapterId: chapter.chapterId },
+diff --git a/app/services/chapter_archive_service.ts b/app/services/chapter_archive_service.ts
+new file mode 100644
+index 0000000..b36e7c6
+--- /dev/null
++++ b/app/services/chapter_archive_service.ts
+@@ -0,0 +1,60 @@
++import fs from 'node:fs/promises'
++
++export type ArchiveExtractType = 'zip' | 'rar' | '7z'
++
++export class UnsupportedArchiveTypeError extends Error {
++  readonly chapterType: string | null | undefined
++
++  constructor(chapterType: string | null | undefined) {
++    super(`不支持的章节压缩格式: ${chapterType || 'unknown'}`)
++    this.name = 'UnsupportedArchiveTypeError'
++    this.chapterType = chapterType
++  }
++}
++
++/** 统一章节类型别名，旧库的 cbz/cbr 也按 zip/rar 处理。 */
++export function normalize_archive_type(
++  chapterType: string | null | undefined
++): ArchiveExtractType | null {
++  const type = String(chapterType || '').trim().toLowerCase()
++  if (type === 'zip' || type === 'cbz') return 'zip'
++  if (type === 'rar' || type === 'cbr') return 'rar'
++  if (type === '7z') return '7z'
++  return null
++}
++
++export function is_extractable_archive_type(chapterType: string | null | undefined) {
++  return normalize_archive_type(chapterType) !== null
++}
++
++/**
++ * 按章节类型分派解压器；三个解压库均按需动态 import，避免拖慢 HTTP 启动与首请求。
++ * - zip/cbz/epub 容器（chapterType=zip）：adm-zip
++ * - rar/cbr：node-unrar-js（WASM 版 unrar，无需系统 unrar 二进制）
++ * - 7z：node-7z + 镜像内 Alpine 7zip 的 /usr/bin/7z
++ */
++export async function extract_chapter_archive(
++  chapterType: string | null | undefined,
++  sourceFile: string,
++  outputDir: string
++): Promise<ArchiveExtractType> {
++  const type = normalize_archive_type(chapterType)
++  if (!type) throw new UnsupportedArchiveTypeError(chapterType)
++
++  await fs.mkdir(outputDir, { recursive: true })
++  if (type === 'zip') {
++    const { unzipFile } = await import('#utils/unzip')
++    unzipFile(sourceFile, outputDir)
++    return type
++  }
++  if (type === 'rar') {
++    const { extractRar } = await import('#utils/unrar')
++    const extracted = await extractRar(sourceFile, outputDir)
++    if (!extracted) throw new Error('RAR 压缩包内没有可提取文件')
++    return type
++  }
++
++  const { extract7z } = await import('#utils/un7z')
++  await extract7z(sourceFile, outputDir)
++  return type
++}
+diff --git a/app/services/compress_chapter_job.ts b/app/services/compress_chapter_job.ts
+index d931cc7..73836f9 100644
+--- a/app/services/compress_chapter_job.ts
++++ b/app/services/compress_chapter_job.ts
+@@ -1,6 +1,5 @@
+-import { unzipFile } from '#utils/unzip'
+-import { extractRar } from '#utils/unrar'
+-import { extract7z } from '#utils/un7z'
++import fs from 'node:fs/promises'
++import { extract_chapter_archive } from '#services/chapter_archive_service'
+ import prisma from '#start/prisma'
+ import { activeChapter } from '#services/library_visibility'
+ import { libraryPathContextForPathId } from '#services/library_path_service'
+@@ -35,18 +34,13 @@ export default class CompressChapterJob {
+     if (!chapter || chapter.deleteFlag === 1) throw new Error('章节不存在')
+     const libraryPath = await libraryPathContextForPathId(chapter.pathId)
+     this.chapterPath = libraryPath.resolve(chapter.chapterPath)
+-    switch (this.chapterType) {
+-      case 'zip':
+-        await unzipFile(this.chapterPath, this.compressPath)
+-        break
+-      case 'rar':
+-        await extractRar(this.chapterPath, this.compressPath)
+-        break
+-      case '7z':
+-        await extract7z(this.chapterPath, this.compressPath)
+-        break
+-      default:
+-        console.log('未知的压缩类型:', this.chapterType)
++    try {
++      await fs.rm(this.compressPath, { recursive: true, force: true }).catch(() => {})
++      await extract_chapter_archive(this.chapterType, this.chapterPath, this.compressPath)
++    } catch (error) {
++      await prisma.compress.deleteMany({ where: { chapterId: this.chapterId } }).catch(() => {})
++      await fs.rm(this.compressPath, { recursive: true, force: true }).catch(() => {})
++      throw error
+     }
+ 
+     await prisma.compress.upsert({
+diff --git a/app/services/media_file_access_service.ts b/app/services/media_file_access_service.ts
+index 10e8952..4733d55 100644
+--- a/app/services/media_file_access_service.ts
++++ b/app/services/media_file_access_service.ts
+@@ -18,6 +18,10 @@ import {
+ } from '#utils/index'
+ import { mark_module_loaded } from '#utils/request_timing'
+ import { isDirectoryChapterType } from '#utils/archive_types'
++import {
++  extract_chapter_archive,
++  is_extractable_archive_type,
++} from './chapter_archive_service.js'
+ 
+ mark_module_loaded('service:media_file_access')
+ 
+@@ -47,7 +51,7 @@ export type LibraryRoot = {
+ 
+ type ChapterImagePageResult =
+   | { ok: true; file: string; mimeType?: string }
+-  | { ok: false; status: 403 | 404; message: string }
++  | { ok: false; status: 403 | 404 | 415 | 422; message: string }
+ 
+ export type ResolvedChapterSource = {
+   pathInfo: any
+@@ -538,7 +542,7 @@ export async function resolveChapterSource(chapter: any): Promise<ChapterSourceR
+   return { ok: true, source: { pathInfo, realChapterPath, stat } }
+ }
+ 
+-async function extractZipChapterToDirectory(
++async function extractArchiveChapterToDirectory(
+   chapter: any,
+   sourceFile: string
+ ): Promise<string | null> {
+@@ -553,13 +557,13 @@ async function extractZipChapterToDirectory(
+ 
+   const rawTarget = path.join(rawRoot, `smanga_chapter_${chapter.chapterId}`)
+   try {
++    await fs.rm(rawTarget, { recursive: true, force: true }).catch(() => {})
+     await fs.mkdir(rawTarget, { recursive: true })
+     const realTarget = await fs.realpath(rawTarget)
+     if (!isWithinLibraryDirectory(realRoot, realTarget)) return null
+ 
+-    // 压缩库只在首次真正需要解压 ZIP 章节时加载。
+-    const { unzipFile } = await import('#utils/unzip')
+-    unzipFile(sourceFile, rawTarget)
++    // 按 zip/rar/7z 分派解压器，解压库按需动态加载。
++    await extract_chapter_archive(chapter.chapterType, sourceFile, rawTarget)
+ 
+     const realExtract = await fs.realpath(rawTarget)
+     if (!isWithinLibraryDirectory(realRoot, realExtract)) return null
+@@ -584,6 +588,7 @@ async function extractZipChapterToDirectory(
+     }
+     return realExtract
+   } catch {
++    await fs.rm(rawTarget, { recursive: true, force: true }).catch(() => {})
+     return null
+   }
+ }
+@@ -591,7 +596,7 @@ async function extractZipChapterToDirectory(
+ /**
+  * 按 chapterId + page 在服务端定位图片（1-based）。
+  * 不信任客户端提供的 file 路径；调用方仍须再执行一次 realpath 边界校验。
+- * allowZipExtract=true 时兼容 OPDS PSE 首次访问未解压 ZIP 章节的行为。
++ * allowZipExtract=true 时兼容 OPDS PSE 首次访问未解压 ZIP/RAR/7Z 章节的行为。
+  */
+ export async function resolveChapterImagePage(
+   user: FileAccessUser,
+@@ -624,15 +629,24 @@ export async function resolveChapterImagePage(
+     return { ok: true, file: realChapterPath, mimeType: 'application/pdf' }
+   }
+ 
++  const isDirectory = isDirectoryChapterType(chapter.chapterType) || chapterStat.isDirectory()
++  if (!isDirectory && !is_extractable_archive_type(chapter.chapterType)) {
++    return {
++      ok: false,
++      status: 415,
++      message: `暂不支持该章节格式（${chapter.chapterType || 'unknown'}）`,
++    }
++  }
++
+   const exclude = pathInfo.exclude || ''
+   let contentDir = ''
+   let cacheVersion = ''
+ 
+-  if (isDirectoryChapterType(chapter.chapterType) || chapterStat.isDirectory()) {
++  if (isDirectory) {
+     contentDir = realChapterPath
+   } else {
+     const compress = await prisma.compress.findUnique({ where: { chapterId } })
+-    if (compress?.compressPath) {
++    if (compress?.compressPath && compress.compressStatus === 'compressed') {
+       const realCompressRoot = await realpathOrNull(path_compress())
+       const realCompressDir = await realpathOrNull(compress.compressPath)
+       if (realCompressRoot && realCompressDir) {
+@@ -644,19 +658,28 @@ export async function resolveChapterImagePage(
+       }
+     }
+ 
+-    if (!contentDir && options.allowZipExtract && ['zip', 'cbz'].includes(chapter.chapterType)) {
++    let extractFailed = false
++    if (!contentDir && options.allowZipExtract && is_extractable_archive_type(chapter.chapterType)) {
+       let pending = chapterExtractPending.get(chapterId)
+       if (!pending) {
+-        pending = extractZipChapterToDirectory(chapter, realChapterPath).finally(() => {
++        pending = extractArchiveChapterToDirectory(chapter, realChapterPath).finally(() => {
+           chapterExtractPending.delete(chapterId)
+         })
+         chapterExtractPending.set(chapterId, pending)
+       }
+       const extractedDir = await pending
+       if (extractedDir) contentDir = extractedDir
++      else extractFailed = true
+     }
+ 
+     if (!contentDir) {
++      if (extractFailed) {
++        return {
++          ok: false,
++          status: 422,
++          message: '章节压缩文件解压失败（格式不受支持或文件损坏）',
++        }
++      }
+       return { ok: false, status: 404, message: '章节尚未解压' }
+     }
+   }

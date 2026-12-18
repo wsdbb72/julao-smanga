@@ -1,0 +1,1299 @@
+From f38e56c58aa602c8a38c3b11ece588d4ef97137c Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 02:17:11 +0800
+Subject: [PATCH] fix(P0-2): require auth and enforce share/file access
+ boundaries
+
+---
+ app/controllers/files_controller.ts          |  69 +---
+ app/controllers/shares_controller.ts         | 261 +++++++-----
+ app/middleware/auth_middleware.ts            |   5 +-
+ app/services/media_file_access_service.ts    | 409 +++++++++++++++++++
+ app/services/share_access_service.ts         | 118 ++++++
+ app/validators/share.ts                      |   4 +-
+ tests/unit/media_file_access_service.spec.ts |  80 ++++
+ tests/unit/share_access_service.spec.ts      |  89 ++++
+ 8 files changed, 878 insertions(+), 157 deletions(-)
+ create mode 100644 app/services/media_file_access_service.ts
+ create mode 100644 app/services/share_access_service.ts
+ create mode 100644 tests/unit/media_file_access_service.spec.ts
+ create mode 100644 tests/unit/share_access_service.spec.ts
+
+diff --git a/app/controllers/files_controller.ts b/app/controllers/files_controller.ts
+index 17cd395..5fb2975 100644
+--- a/app/controllers/files_controller.ts
++++ b/app/controllers/files_controller.ts
+@@ -1,73 +1,42 @@
+-import { activePath, activeChapter, isArchivedLibraryFile } from '#services/library_visibility'
+ import type { HttpContext } from '@adonisjs/core/http'
+ import fs from 'fs'
+ import path from 'path'
+-import { get_os, is_img, path_compress } from '#utils/index'
++import { get_os, is_img } from '#utils/index'
+ import { fileQueryValidator } from '#validators/file'
+-import prisma from '#start/prisma'
+-import { isWithinLibraryDirectory, LibraryPathContext } from '#services/library_path_service'
+-
+-// 获取所有媒体库允许的路径前缀
+-async function getAllowedPaths(): Promise<string[]> {
+-  const paths = await prisma.path.findMany({
+-    where: activePath,
+-    include: { storageRoot: true },
+-  })
+-  const allowedPaths: string[] = []
+-  for (const pathInfo of paths) {
+-    try {
+-      allowedPaths.push(new LibraryPathContext(pathInfo).resolve(pathInfo.pathContent))
+-    } catch {
+-      // 单个存储根停用时，其他媒体库仍然可读。
+-    }
+-  }
+-  return allowedPaths
+-}
+-
+-function isPathAllowed(filePath: string, allowedPaths: string[]): boolean {
+-  return allowedPaths.some((allowed) => isWithinLibraryDirectory(allowed, filePath))
+-}
+-
+-async function isActiveCompressFile(file: string) {
+-  const root = path_compress()
+-  if (!isWithinLibraryDirectory(root, file)) return false
+-  const topDirectory = path.relative(root, file).split(path.sep)[0]
+-  if (!topDirectory) return false
+-  return Boolean(await prisma.compress.findFirst({
+-    where: { compressPath: path.join(root, topDirectory), chapter: activeChapter },
+-    select: { compressId: true },
+-  }))
+-}
++import {
++  authorizeLibraryOrCompressFile,
++  resolveRealFile,
++} from '#services/media_file_access_service'
+ 
+ export default class FilesController {
+   public async index({ request, response }: HttpContext) {
+     const { file } = await fileQueryValidator.validate(request.qs())
+ 
+-    // 路径安全校验：只允许访问媒体库路径和解压目录下的文件
+-    const allowedPaths = await getAllowedPaths()
+-    if (await isArchivedLibraryFile(file) ||
+-        (!isPathAllowed(file, allowedPaths) && !(await isActiveCompressFile(file)))) {
+-      return response.status(403).json({
+-        message: '无权访问该路径',
+-        error: 'path not allowed.',
+-      })
+-    }
+-
+-    // 检查文件是否存在
+-    if (!fs.existsSync(file)) {
++    // 先解析 realpath，边界判断全部基于真实路径，阻断 `..` 与符号链接逃逸。
++    const resolved = await resolveRealFile(file)
++    if (!resolved) {
+       return response.status(400).json({
+         message: '图片路径错误',
+         error: 'image error.',
+       })
+     }
+ 
++    // 只允许媒体根目录/解压目录内的文件，同时必须拥有对应媒体库权限。
++    const user = (request as any).user
++    if (!(await authorizeLibraryOrCompressFile(user, resolved.realPath))) {
++      return response.status(403).json({
++        message: '无权访问该路径',
++        error: 'path not allowed.',
++      })
++    }
++
+     let fileType = 'image/jpeg'
+-    if (is_img(file) === false) {
++    if (is_img(resolved.realPath) === false) {
+       fileType = 'application/octet-stream'
+     }
+ 
+     response.header('Content-Type', fileType)
+-    response.stream(fs.createReadStream(file))
++    response.stream(fs.createReadStream(resolved.realPath))
+   }
+ 
+   public async apk({ response }: HttpContext) {
+diff --git a/app/controllers/shares_controller.ts b/app/controllers/shares_controller.ts
+index 0615ba8..cb1e62b 100644
+--- a/app/controllers/shares_controller.ts
++++ b/app/controllers/shares_controller.ts
+@@ -2,12 +2,20 @@ import { activeManga, activeChapter } from '#services/library_visibility'
+ import type { HttpContext } from '@adonisjs/core/http'
+ import prisma from '#start/prisma'
+ import { v4 as uuidv4 } from 'uuid'
+-import { media as mediaType } from '@prisma/client'
+ import * as fs from 'fs'
+ import * as path from 'path'
+ import { image_files } from '#utils/index'
+ import { LibraryPathContext, libraryPathContextForPathId } from '#services/library_path_service'
+ import { resolveLibraryFileRecord, resolveLibraryFiles } from '#services/library_file_response'
++import {
++  relativeImagePaths,
++  sanitizeSharePayload,
++  shareAllowsChapter,
++  shareAllowsManga,
++  shareAllowsMedia,
++  shareAvailability,
++} from '#services/share_access_service'
++import type { share as ShareRecord } from '@prisma/client'
+ import {
+   listShareValidator,
+   idParamShareValidator,
+@@ -138,49 +146,106 @@ export default class SharesController {
+     return response.json({ code: 200, message: '分享已删除', status: 'success' })
+   }
+ 
+-  async analysis({ request, response }: HttpContext) {
+-    const { secret, mangaId, chapterId } = await analysisShareValidator.validate(request.all())
+-    let media: (mediaType & { mangaCount?: number }) | null | void = null
+-    let manga: any = null
+-
+-    const share = await prisma.share.findFirst({
+-      where: { secret },
+-    })
+-
++  /** 读取有效分享；不存在返回 404，禁用/过期/损坏返回 403。 */
++  private async loadUsableShare(secret: string, response: HttpContext['response']): Promise<ShareRecord | null> {
++    const share = await prisma.share.findFirst({ where: { secret } })
+     if (!share) {
+-      return response
+-        .status(404)
+-        .json({ code: 404, message: '分享未找到', status: 'not found' })
++      response.status(404).json({ code: 404, message: '分享未找到', status: 'not found' })
++      return null
+     }
+-
+-    if (share.enable === 0) {
+-      return response
+-        .status(403)
+-        .json({ code: 403, message: '分享已禁用', status: 'share disabled' })
++    const state = shareAvailability(share)
++    if (state === 'disabled') {
++      response.status(403).json({ code: 403, message: '分享已禁用', status: 'share disabled' })
++      return null
+     }
+-
+-    // 分享已过期
+-    if (share.expires && new Date(share.expires) < new Date()) {
+-      return response
+-        .status(403)
+-        .json({ code: 403, message: '分享已过期', status: 'share expired' })
++    if (state === 'expired') {
++      response.status(403).json({ code: 403, message: '分享已过期', status: 'share expired' })
++      return null
++    }
++    if (state === 'invalid') {
++      response.status(403).json({ code: 403, message: '分享配置无效', status: 'share invalid' })
++      return null
+     }
++    return share
++  }
++
++  private denyShareScope(response: HttpContext['response'], message = '请求资源不在分享范围内') {
++    return response
++      .status(403)
++      .json({ code: 403, message, status: 'share scope denied' })
++  }
++
++  private addDetectedCovers(chapters: any[], sourceWebsite: string | null, libraryPath: LibraryPathContext) {
++    chapters.forEach((chapter: any) => {
++      chapter.chapterPath = libraryPath.resolve(chapter.chapterPath)
++      const dirOutExt = chapter.chapterPath.replace(/(.cbr|.cbz|.zip|.7z|.epub|.rar|.pdf)$/i, '')
++
++      if (sourceWebsite === 'toptoon') {
++        chapter.outCovers = [`${dirOutExt}.jpg`, `${dirOutExt}-1.jpg`]
++        return
++      }
++
++      if (sourceWebsite === 'toomics') {
++        chapter.outCovers = [`${dirOutExt}.jpg`]
++        return
++      }
++
++      const extensions = ['.png', '.PNG', '.jpg', '.jpeg', '.JPG', '.webp', '.WEBP']
++      extensions.some((ext) => {
++        const picPath = dirOutExt + ext
++        if (fs.existsSync(picPath)) {
++          chapter.outCovers = [picPath]
++          return true
++        }
++        return false
++      })
++    })
++  }
++
++  async analysis({ request, response }: HttpContext) {
++    const { secret, mangaId, chapterId } = await analysisShareValidator.validate(request.all())
++    let media: any = null
++    let manga: any = null
++
++    const share = await this.loadUsableShare(secret, response)
++    if (!share) return
+ 
+     const sharedMedia = await prisma.media.findFirst({ where: { mediaId: share.mediaId, deleteFlag: 0 } })
+     if (!sharedMedia) return response.status(404).json({ code: 404, message: '媒体库不存在或已停用' })
+ 
+-    // 如果传了 mangaId，优先返回该漫画的章节信息
++    // 无论随后走哪个分支，都先验证 chapterId 是否属于分享范围。
++    let requestedChapter: any = null
++    if (chapterId) {
++      requestedChapter = await prisma.chapter.findUnique({
++        where: { chapterId, ...activeChapter },
++      })
++      if (!requestedChapter) {
++        return response
++          .status(404)
++          .json({ code: 404, message: '章节未找到', status: 'chapter not found' })
++      }
++      if (!shareAllowsChapter(share, requestedChapter)) {
++        return this.denyShareScope(response, '该章节不在分享范围内')
++      }
++      if (mangaId && requestedChapter.mangaId !== mangaId) {
++        return this.denyShareScope(response, '章节不属于请求的漫画')
++      }
++    }
++
++    // 如果传了 mangaId，返回该漫画的章节列表（必须先通过分享作用域校验）。
+     if (mangaId) {
+       const mangaFound = await prisma.manga.findUnique({
+         where: { mangaId, ...activeManga },
+         include: { media: true },
+       })
+-
+       if (!mangaFound) {
+         return response
+           .status(404)
+           .json({ code: 404, message: '漫画未找到', status: 'manga not found' })
+       }
++      if (!shareAllowsManga(share, mangaFound)) {
++        return this.denyShareScope(response, '该漫画不在分享范围内')
++      }
+ 
+       const sourceWebsite = mangaFound.media.sourceWebsite
+       const libraryPath = await libraryPathContextForPathId(mangaFound.pathId)
+@@ -188,61 +253,36 @@ export default class SharesController {
+         where: { mangaId, ...activeChapter },
+         orderBy: { chapterNumber: 'asc' },
+       })
++      this.addDetectedCovers(chapters, sourceWebsite, libraryPath)
+ 
+-      // 检查章节是否有外置封面
+-      chapters.forEach((chapter: any) => {
+-        chapter.chapterPath = libraryPath.resolve(chapter.chapterPath)
+-        const dirOutExt = chapter.chapterPath.replace(
+-          /(.cbr|.cbz|.zip|.7z|.epub|.rar|.pdf)$/i,
+-          ''
+-        )
+-
+-        if (sourceWebsite === 'toptoon') {
+-          chapter.outCovers = [`${dirOutExt}.jpg`, `${dirOutExt}-1.jpg`]
+-          return
+-        }
+-
+-        if (sourceWebsite === 'toomics') {
+-          chapter.outCovers = [`${dirOutExt}.jpg`]
+-          return
+-        }
+-
+-        const extensions = ['.png', '.PNG', '.jpg', '.jpeg', '.JPG', '.webp', '.WEBP']
+-        extensions.some((ext) => {
+-          const picPath = dirOutExt + ext
+-          if (fs.existsSync(picPath)) {
+-            chapter.outCovers = [picPath]
+-            return true
+-          }
+-        })
+-      })
+-
++      const safeList = sanitizeSharePayload(await resolveLibraryFiles(chapters))
+       return response.json({
+         code: 200,
+         message: '章节列表获取成功',
+-        list: await resolveLibraryFiles(chapters),
++        list: safeList,
+         count: chapters.length,
+       })
+     }
+ 
+-    // 如果传了 chapterId，返回该章节的详细信息
++    // 如果传了 chapterId，返回该章节的图片相对路径。
+     if (chapterId) {
+-      const chapter = await prisma.chapter.findUnique({
+-        where: { chapterId, ...activeChapter },
+-      })
+-      if (!chapter) {
+-        return response
+-          .status(404)
+-          .json({ code: 404, message: '章节未找到', status: 'chapter not found' })
+-      }
++      const chapter = requestedChapter
+       let images: string[] = []
++      let baseDirectory = ''
+       try {
+         const libraryPath = await libraryPathContextForPathId(chapter.pathId)
+-        images = image_files(libraryPath.resolve(chapter.chapterPath))
++        baseDirectory = libraryPath.resolve(chapter.chapterPath)
++        images = image_files(baseDirectory)
+       } catch {
+         // 文件暂不可读时保留原有空列表响应。
+       }
+-      return response.json({ code: 200, message: '章节信息获取成功', list: images, count: images.length })
++      const safeImages = baseDirectory ? relativeImagePaths(baseDirectory, images) : []
++      return response.json({
++        code: 200,
++        message: '章节信息获取成功',
++        list: safeImages,
++        count: safeImages.length,
++      })
+     }
+ 
+     if (share.shareType === 'media') {
+@@ -259,9 +299,9 @@ export default class SharesController {
+       media.mangaCount = await prisma.manga.count({
+         where: { mediaId: share.mediaId, ...activeManga },
+       })
+-    } else if (share.shareType === 'manga' && share.mangaId) {
++    } else {
+       manga = await prisma.manga.findUnique({
+-        where: { mangaId: share.mangaId, ...activeManga },
++        where: { mangaId: share.mangaId!, ...activeManga },
+         include: {
+           media: {
+             select: {
+@@ -293,9 +333,9 @@ export default class SharesController {
+           manga.outCovers = [picPath]
+           return true
+         }
++        return false
+       })
+ 
+-      // 有元数据文件
+       if (fs.existsSync(dirMeta)) {
+         const metaFiles = fs.readdirSync(dirMeta, 'utf-8')
+         manga.metaFiles = metaFiles.map((file) => path.join(dirMeta, file))
+@@ -307,11 +347,18 @@ export default class SharesController {
+     }
+ 
+     const mangaFiles = await resolveLibraryFileRecord(manga)
+-    return response.json({ code: 200, message: '分析成功', data: { share, media, manga: mangaFiles } })
++    return response.json({
++      code: 200,
++      message: '分析成功',
++      data: sanitizeSharePayload({ share, media, manga: mangaFiles }),
++    })
+   }
+ 
+   async analysis_chapters({ request, response }: HttpContext) {
+-    const { mangaId } = await analysisChaptersShareValidator.validate(request.all())
++    const { secret, mangaId } = await analysisChaptersShareValidator.validate(request.all())
++
++    const share = await this.loadUsableShare(secret, response)
++    if (!share) return
+ 
+     const manga = await prisma.manga.findUnique({
+       where: { mangaId, ...activeManga },
+@@ -323,6 +370,9 @@ export default class SharesController {
+         .status(404)
+         .json({ code: 404, message: '漫画未找到', status: 'manga not found' })
+     }
++    if (!shareAllowsManga(share, manga)) {
++      return this.denyShareScope(response, '该漫画不在分享范围内')
++    }
+ 
+     const sourceWebsite = manga.media.sourceWebsite
+     const libraryPath = await libraryPathContextForPathId(manga.pathId)
+@@ -330,42 +380,23 @@ export default class SharesController {
+       where: { mangaId, ...activeChapter },
+       orderBy: { chapterNumber: 'asc' },
+     })
++    this.addDetectedCovers(chapters, sourceWebsite, libraryPath)
+ 
+-    // 检查章节是否有外置封面
+-    chapters.forEach((chapter: any) => {
+-      chapter.chapterPath = libraryPath.resolve(chapter.chapterPath)
+-      const dirOutExt = chapter.chapterPath.replace(/(.cbr|.cbz|.zip|.7z|.epub|.rar|.pdf)$/i, '')
+-
+-      if (sourceWebsite === 'toptoon') {
+-        chapter.outCovers = [`${dirOutExt}.jpg`, `${dirOutExt}-1.jpg`]
+-        return
+-      }
+-
+-      if (sourceWebsite === 'toomics') {
+-        chapter.outCovers = [`${dirOutExt}.jpg`]
+-        return
+-      }
+-
+-      const extensions = ['.png', '.PNG', '.jpg', '.jpeg', '.JPG', '.webp', '.WEBP']
+-      extensions.some((ext) => {
+-        const picPath = dirOutExt + ext
+-        if (fs.existsSync(picPath)) {
+-          chapter.outCovers = [picPath]
+-          return true
+-        }
+-      })
+-    })
+-
++    const safeList = sanitizeSharePayload(await resolveLibraryFiles(chapters))
+     return response.json({
+       code: 200,
+       message: '章节列表获取成功',
+-      list: await resolveLibraryFiles(chapters),
++      list: safeList,
+       count: chapters.length,
+     })
+   }
+ 
+   async analysis_images({ request, response }: HttpContext) {
+-    const { chapterId } = await analysisImagesShareValidator.validate(request.all())
++    const { secret, chapterId } = await analysisImagesShareValidator.validate(request.all())
++
++    const share = await this.loadUsableShare(secret, response)
++    if (!share) return
++
+     const chapter = await prisma.chapter.findUnique({
+       where: { chapterId, ...activeChapter },
+     })
+@@ -374,21 +405,43 @@ export default class SharesController {
+         .status(404)
+         .json({ code: 404, message: '章节未找到', status: 'chapter not found' })
+     }
++    if (!shareAllowsChapter(share, chapter)) {
++      return this.denyShareScope(response, '该章节不在分享范围内')
++    }
++
+     let images: string[] = []
++    let baseDirectory = ''
+     try {
+       const libraryPath = await libraryPathContextForPathId(chapter.pathId)
+-      images = image_files(libraryPath.resolve(chapter.chapterPath))
++      baseDirectory = libraryPath.resolve(chapter.chapterPath)
++      images = image_files(baseDirectory)
+     } catch {
+       images = []
+     }
+-    return response.json({ code: 200, message: '章节信息获取成功', list: images, count: images.length })
++    const safeImages = baseDirectory ? relativeImagePaths(baseDirectory, images) : []
++    return response.json({
++      code: 200,
++      message: '章节信息获取成功',
++      list: safeImages,
++      count: safeImages.length,
++    })
+   }
+ 
+   async analysis_mangas({ request, response }: HttpContext) {
+-    const { mediaId } = await analysisMangasShareValidator.validate(request.all())
++    const { secret, mediaId } = await analysisMangasShareValidator.validate(request.all())
++
++    const share = await this.loadUsableShare(secret, response)
++    if (!share) return
++    if (!shareAllowsMedia(share, mediaId)) {
++      return this.denyShareScope(response, '该媒体库不在分享范围内')
++    }
+ 
+     const mangas = await prisma.manga.findMany({
+-      where: { mediaId, ...activeManga },
++      where: {
++        mediaId,
++        ...activeManga,
++        ...(share.shareType === 'manga' ? { mangaId: share.mangaId! } : {}),
++      },
+       orderBy: { mangaName: 'asc' },
+       include: {
+         path: { include: { storageRoot: true } },
+@@ -418,9 +471,9 @@ export default class SharesController {
+           manga.outCovers = [picPath]
+           return true
+         }
++        return false
+       })
+ 
+-      // 有元数据文件
+       if (fs.existsSync(dirMeta)) {
+         const metaFiles = fs.readdirSync(dirMeta, 'utf-8')
+         manga.metaFiles = metaFiles.map((file) => path.join(dirMeta, file))
+@@ -435,7 +488,7 @@ export default class SharesController {
+     return response.json({
+       code: 200,
+       message: '漫画列表获取成功',
+-      list: await resolveLibraryFiles(list),
++      list: sanitizeSharePayload(await resolveLibraryFiles(list)),
+       count: list.length,
+     })
+   }
+diff --git a/app/middleware/auth_middleware.ts b/app/middleware/auth_middleware.ts
+index bdc4a47..30fd482 100644
+--- a/app/middleware/auth_middleware.ts
++++ b/app/middleware/auth_middleware.ts
+@@ -45,7 +45,8 @@ export default class AuthMiddleware {
+       return
+     }
+ 
+-    const skipRoutes = ['/deploy', '/test', '/login', '/file', '/analysis', '/homepage', '/tracker', '/p2p/serve', '/p2p/verify']
++    // /file、/analysis 已纳入用户 token 鉴权。
++    const skipRoutes = ['/deploy', '/test', '/login', '/homepage', '/tracker', '/p2p/serve', '/p2p/verify']
+ 
+     // 用 "全等 或 以 prefix/ 开头" 的方式精确匹配,避免 /p2p 误命中 /api/p2p,或 /tracker 误命中 /trackerxxx
+     const url = normalizeApiPath(rawUrl)
+@@ -54,7 +55,7 @@ export default class AuthMiddleware {
+     // 头像图片允许公开访问 (GET only, img 标签不携带 token)
+     const isAvatarGet = url.startsWith('/user/avatar/') && request.method() === 'GET'
+     if (isSkipped || isAvatarGet) {
+-      // 部署/测试/登录/资源/分析/对外接口/对等节点接口 跳过用户 token 校验
++      // 部署/测试/登录/对外接口/对等节点接口跳过用户 token 校验
+       await next()
+       return
+     }
+diff --git a/app/services/media_file_access_service.ts b/app/services/media_file_access_service.ts
+new file mode 100644
+index 0000000..bb2a3cd
+--- /dev/null
++++ b/app/services/media_file_access_service.ts
+@@ -0,0 +1,409 @@
++import fs from 'node:fs/promises'
++import type { Stats } from 'node:fs'
++import path from 'node:path'
++import prisma from '#start/prisma'
++import { activeChapter } from './library_visibility.js'
++import {
++  isWithinLibraryDirectory,
++  LibraryPathContext,
++  LibraryPathError,
++} from './library_path_service.js'
++import {
++  compare_archive_entry_paths,
++  image_files,
++  path_avatars,
++  path_bookmark,
++  path_cache,
++  path_compress,
++  path_poster,
++} from '#utils/index'
++
++export type FileAccessUser =
++  | {
++      userId?: number
++      role?: string | null
++      mediaPermit?: string | null
++      mediaLimit?: number[]
++      mediaPermissons?: Array<{ mediaId: number }>
++      mediaPermissions?: Array<{ mediaId: number }>
++    }
++  | null
++  | undefined
++
++export type ResolvedRealFile = {
++  realPath: string
++  stat: Stats
++}
++
++export type LibraryRoot = {
++  pathId: number
++  mediaId: number
++  rawRoot: string
++  realRoot: string
++}
++
++type ChapterImagePageResult =
++  | { ok: true; file: string }
++  | { ok: false; status: 403 | 404; message: string }
++
++function isMissingFilesystemError(error: unknown) {
++  const code = (error as NodeJS.ErrnoException | undefined)?.code
++  return (
++    code === 'ENOENT' ||
++    code === 'ENOTDIR' ||
++    code === 'EACCES' ||
++    code === 'EPERM' ||
++    code === 'ELOOP'
++  )
++}
++
++async function realpathOrNull(target: string): Promise<string | null> {
++  try {
++    return await fs.realpath(target)
++  } catch (error) {
++    if (isMissingFilesystemError(error)) return null
++    throw error
++  }
++}
++
++function uniqueStrings(values: string[]) {
++  return [...new Set(values.filter(Boolean))]
++}
++
++export function userCanAccessMedia(user: FileAccessUser, mediaId: number) {
++  if (!user) return false
++  if (user.role === 'admin' || user.mediaPermit === 'all') return true
++
++  const permitted = new Set<number>()
++  for (const id of user.mediaLimit ?? []) permitted.add(Number(id))
++  for (const entry of user.mediaPermissons ?? []) permitted.add(Number(entry.mediaId))
++  for (const entry of user.mediaPermissions ?? []) permitted.add(Number(entry.mediaId))
++  return permitted.has(Number(mediaId))
++}
++
++/**
++ * 先解析真实路径和文件类型。后续所有边界判断都基于 realpath，避免 `..`
++ * 或目录内符号链接把请求带出媒体根目录。
++ */
++export async function resolveRealFile(file: string): Promise<ResolvedRealFile | null> {
++  if (!file || file.includes('\0')) return null
++  try {
++    const realPath = await fs.realpath(file)
++    const stat = await fs.stat(realPath)
++    if (!stat.isFile()) return null
++    return { realPath, stat }
++  } catch (error) {
++    if (isMissingFilesystemError(error)) return null
++    throw error
++  }
++}
++
++export async function resolveLibraryRoot(pathRecord: any): Promise<LibraryRoot | null> {
++  let libraryPath: LibraryPathContext
++  try {
++    libraryPath = new LibraryPathContext(pathRecord)
++  } catch (error) {
++    if (error instanceof LibraryPathError) return null
++    throw error
++  }
++
++  let rawRoot: string
++  if (pathRecord.storageRootId) {
++    if (!libraryPath.rootPath || !pathRecord.pathContent) return null
++    try {
++      // 边界必须是本媒体库自己的 pathContent（如 storageRoot/media-a），
++      // 不能放宽整个 storageRoot，否则同存储根下的其他媒体库会被越权读取。
++      rawRoot = libraryPath.resolve(pathRecord.pathContent)
++    } catch (error) {
++      if (error instanceof LibraryPathError) return null
++      throw error
++    }
++  } else {
++    if (!pathRecord.pathContent) return null
++    rawRoot = path.resolve(pathRecord.pathContent)
++  }
++
++  const realRoot = await realpathOrNull(rawRoot)
++  if (!realRoot) return null
++
++  // 存储根绑定目录若通过符号链接指向挂载根之外，同样拒绝。
++  if (pathRecord.storageRootId && libraryPath.rootPath) {
++    const realStorageRoot = await realpathOrNull(libraryPath.rootPath)
++    if (!realStorageRoot || !isWithinLibraryDirectory(realStorageRoot, realRoot)) return null
++  }
++
++  return {
++    pathId: Number(pathRecord.pathId),
++    mediaId: Number(pathRecord.mediaId),
++    rawRoot,
++    realRoot,
++  }
++}
++
++async function loadLibraryRoots(): Promise<LibraryRoot[]> {
++  const paths = await prisma.path.findMany({
++    include: { storageRoot: true },
++  })
++  const roots: LibraryRoot[] = []
++  for (const record of paths) {
++    const root = await resolveLibraryRoot(record)
++    if (root) roots.push(root)
++  }
++  return roots
++}
++
++async function findActiveCompress(realFile: string) {
++  const rawRoot = path_compress()
++  const realRoot = await realpathOrNull(rawRoot)
++  if (!realRoot || !isWithinLibraryDirectory(realRoot, realFile)) return null
++
++  const relative = path.relative(realRoot, realFile)
++  const topDirectory = relative.split(path.sep)[0]
++  if (!topDirectory || topDirectory === '.' || topDirectory === '..') return null
++
++  const rawCandidate = path.join(rawRoot, topDirectory)
++  const realCandidate = path.join(realRoot, topDirectory)
++  return prisma.compress.findFirst({
++    where: {
++      chapter: activeChapter,
++      OR: [
++        { compressPath: rawCandidate },
++        { compressPath: realCandidate },
++        { compressPath: rawCandidate + path.sep },
++        { compressPath: realCandidate + path.sep },
++        { compressPath: { startsWith: rawCandidate + path.sep } },
++        { compressPath: { startsWith: realCandidate + path.sep } },
++      ],
++    },
++    select: { mediaId: true },
++  })
++}
++
++/** `/api/file` 使用的访问策略：真实文件必须落在活跃/归档媒体根或解压目录内。 */
++export async function authorizeLibraryOrCompressFile(user: FileAccessUser, realFile: string) {
++  if (!user) return false
++
++  const roots = await loadLibraryRoots()
++  for (const root of roots) {
++    if (
++      isWithinLibraryDirectory(root.realRoot, realFile) &&
++      userCanAccessMedia(user, root.mediaId)
++    ) {
++      return true
++    }
++  }
++
++  const compress = await findActiveCompress(realFile)
++  return Boolean(compress && userCanAccessMedia(user, compress.mediaId))
++}
++
++async function findManagedImageReferences(variants: string[]) {
++  const [mediaRows, mangaRows, chapterRows, metaRows] = await Promise.all([
++    prisma.media.findMany({
++      where: { mediaCover: { in: variants } },
++      select: { mediaId: true },
++    }),
++    prisma.manga.findMany({
++      where: { mangaCover: { in: variants } },
++      select: { mediaId: true },
++    }),
++    prisma.chapter.findMany({
++      where: { chapterCover: { in: variants } },
++      select: { mediaId: true },
++    }),
++    prisma.meta.findMany({
++      where: { metaFile: { in: variants } },
++      select: {
++        chapter: { select: { mediaId: true } },
++        manga: { select: { mediaId: true } },
++      },
++    }),
++  ])
++
++  const mediaIds = new Set<number>()
++  for (const row of mediaRows) mediaIds.add(row.mediaId)
++  for (const row of mangaRows) mediaIds.add(row.mediaId)
++  for (const row of chapterRows) mediaIds.add(row.mediaId)
++  for (const row of metaRows) {
++    if (row.chapter?.mediaId) mediaIds.add(row.chapter.mediaId)
++    else if (row.manga?.mediaId) mediaIds.add(row.manga.mediaId)
++  }
++  return [...mediaIds]
++}
++
++function pathVariants(rawRoot: string, realRoot: string, requestedFile: string, realFile: string) {
++  const relative = path.relative(realRoot, realFile)
++  if (!relative || relative === '..' || relative.startsWith('..' + path.sep)) {
++    return uniqueStrings([requestedFile, realFile])
++  }
++  return uniqueStrings([
++    requestedFile,
++    realFile,
++    path.join(rawRoot, relative),
++    path.join(realRoot, relative),
++  ])
++}
++
++async function isReferencedManagedImage(
++  user: FileAccessUser,
++  rawRoot: string,
++  requestedFile: string,
++  realFile: string
++) {
++  const realRoot = await realpathOrNull(rawRoot)
++  if (!realRoot || !isWithinLibraryDirectory(realRoot, realFile)) return false
++
++  const variants = pathVariants(rawRoot, realRoot, requestedFile, realFile)
++  const mediaIds = await findManagedImageReferences(variants)
++  return mediaIds.some((mediaId) => userCanAccessMedia(user, mediaId))
++}
++
++async function isOwnBookmarkImage(user: FileAccessUser, requestedFile: string, realFile: string) {
++  const userId = Number(user?.userId)
++  if (!Number.isSafeInteger(userId) || userId <= 0) return false
++
++  const rawRoot = path_bookmark()
++  const realRoot = await realpathOrNull(rawRoot)
++  if (!realRoot || !isWithinLibraryDirectory(realRoot, realFile)) return false
++
++  const variants = pathVariants(rawRoot, realRoot, requestedFile, realFile)
++  const bookmark = await prisma.bookmark.findFirst({
++    where: {
++      userId,
++      pageImage: { in: variants },
++    },
++    select: { bookmarkId: true, mediaId: true },
++  })
++  return Boolean(bookmark && userCanAccessMedia(user, bookmark.mediaId))
++}
++
++async function isAvatarImage(realFile: string) {
++  const realRoot = await realpathOrNull(path_avatars())
++  return Boolean(realRoot && isWithinLibraryDirectory(realRoot, realFile))
++}
++
++async function isAdminPosterPreview(user: FileAccessUser, realFile: string) {
++  if (!user || (user.role !== 'admin' && user.mediaPermit !== 'all')) return false
++  const realRoot = await realpathOrNull(path_poster())
++  return Boolean(realRoot && isWithinLibraryDirectory(realRoot, realFile))
++}
++
++/**
++ * `/api/image` 的访问策略：
++ * 1. 媒体库 / 解压目录：用户必须有该媒体库权限；
++ * 2. 海报、缓存、书签：必须是数据库引用且属于用户可访问的媒体（书签还须本人所有）；
++ * 3. 头像：允许登录用户读取 avatars 目录内的文件；
++ * 4. 其他路径一律拒绝（包括 .env、config、任意系统文件）。
++ */
++export async function authorizeImageFile(
++  user: FileAccessUser,
++  requestedFile: string,
++  realFile: string
++) {
++  if (!user) return false
++  if (await authorizeLibraryOrCompressFile(user, realFile)) return true
++  if (await isAvatarImage(realFile)) return true
++  // 管理员在封面编辑弹窗上传后、保存 DB 前会立即请求预览；poster 目录内仅存放封面图。
++  if (await isAdminPosterPreview(user, realFile)) return true
++  if (await isOwnBookmarkImage(user, requestedFile, realFile)) return true
++  if (await isReferencedManagedImage(user, path_poster(), requestedFile, realFile)) return true
++  if (await isReferencedManagedImage(user, path_cache(), requestedFile, realFile)) return true
++  return false
++}
++
++/**
++ * 按 chapterId + page 在服务端定位图片（1-based）。
++ * 不信任客户端提供的 file 路径；调用方仍须再执行一次 realpath 边界校验。
++ */
++export async function resolveChapterImagePage(
++  user: FileAccessUser,
++  chapterId: number,
++  page: number
++): Promise<ChapterImagePageResult> {
++  const chapter = await prisma.chapter.findUnique({
++    where: { chapterId, ...activeChapter },
++  })
++  if (!chapter) return { ok: false, status: 404, message: '章节不存在' }
++  if (!userCanAccessMedia(user, chapter.mediaId)) {
++    return { ok: false, status: 403, message: '没有权限访问该章节' }
++  }
++
++  const pathRecord = await prisma.path.findUnique({
++    where: { pathId: chapter.pathId },
++    include: { storageRoot: true },
++  })
++  if (!pathRecord) return { ok: false, status: 404, message: '章节路径不存在' }
++
++  let rawChapterPath: string
++  try {
++    rawChapterPath = new LibraryPathContext(pathRecord).resolve(chapter.chapterPath)
++  } catch (error) {
++    if (error instanceof LibraryPathError)
++      return { ok: false, status: 404, message: '章节路径无效' }
++    throw error
++  }
++
++  if (chapter.chapterType === 'pdf') {
++    if (page !== 1) return { ok: false, status: 404, message: '图片页不存在' }
++    return { ok: true, file: rawChapterPath }
++  }
++
++  const root = await resolveLibraryRoot(pathRecord)
++  if (!root) return { ok: false, status: 404, message: '媒体根目录不可用' }
++
++  let realChapterPath: string
++  try {
++    realChapterPath = await fs.realpath(rawChapterPath)
++  } catch (error) {
++    if (isMissingFilesystemError(error))
++      return { ok: false, status: 404, message: '章节文件不存在' }
++    throw error
++  }
++  if (!isWithinLibraryDirectory(root.realRoot, realChapterPath)) {
++    return { ok: false, status: 403, message: '章节路径超出媒体根目录' }
++  }
++
++  let chapterStat: Stats
++  try {
++    chapterStat = await fs.stat(realChapterPath)
++  } catch (error) {
++    if (isMissingFilesystemError(error))
++      return { ok: false, status: 404, message: '章节文件不存在' }
++    throw error
++  }
++
++  const exclude = pathRecord.exclude || ''
++  let images: string[]
++  if (chapter.chapterType === 'img' || chapterStat.isDirectory()) {
++    try {
++      images = image_files(realChapterPath, exclude).sort(compare_archive_entry_paths)
++    } catch {
++      return { ok: false, status: 404, message: '章节目录无法读取' }
++    }
++  } else {
++    const compress = await prisma.compress.findUnique({ where: { chapterId } })
++    if (!compress?.compressPath) return { ok: false, status: 404, message: '章节尚未解压' }
++
++    const realCompressRoot = await realpathOrNull(path_compress())
++    let realCompressPath: string
++    try {
++      realCompressPath = await fs.realpath(compress.compressPath)
++    } catch (error) {
++      if (isMissingFilesystemError(error))
++        return { ok: false, status: 404, message: '解压目录不存在' }
++      throw error
++    }
++    if (!realCompressRoot || !isWithinLibraryDirectory(realCompressRoot, realCompressPath)) {
++      return { ok: false, status: 403, message: '解压目录超出允许范围' }
++    }
++    try {
++      images = image_files(realCompressPath, exclude).sort(compare_archive_entry_paths)
++    } catch {
++      return { ok: false, status: 404, message: '解压目录无法读取' }
++    }
++  }
++
++  const file = images[page - 1]
++  if (!file) return { ok: false, status: 404, message: '图片页不存在' }
++  return { ok: true, file }
++}
+diff --git a/app/services/share_access_service.ts b/app/services/share_access_service.ts
+new file mode 100644
+index 0000000..7f84bcc
+--- /dev/null
++++ b/app/services/share_access_service.ts
+@@ -0,0 +1,118 @@
++import path from 'node:path'
++
++export type ShareScopeRecord = {
++  shareType: string
++  mediaId: number
++  mangaId?: number | null
++}
++
++export type ShareStateRecord = ShareScopeRecord & {
++  enable?: number | null
++  expires?: Date | string | null
++}
++
++const FILESYSTEM_PATH_FIELDS = new Set([
++  'mangaPath',
++  'chapterPath',
++  'mangaCover',
++  'chapterCover',
++  'mediaCover',
++  'metaFile',
++  'metaFiles',
++  'outCovers',
++  'pathContent',
++  'rootPath',
++])
++
++const URL_FIELDS = new Set(['link', 'origin', 'href', 'url'])
++const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i
++
++function isAbsoluteFileSystemPath(value: string) {
++  return path.posix.isAbsolute(value) || path.win32.isAbsolute(value) || value.startsWith('\\\\')
++}
++
++/** 响应中只保留文件名，不暴露挂载点、存储根或其它服务器目录。 */
++export function safePathLabel(value: string) {
++  const normalized = String(value || '').replace(/\\/g, '/')
++  const base = path.posix.basename(normalized)
++  return base === '/' || base === '.' || base === '..' ? '' : base
++}
++
++function sanitizeResponseValue(value: any, key = ''): any {
++  if (Array.isArray(value)) {
++    return value.map((item) => sanitizeResponseValue(item, key))
++  }
++  if (typeof value === 'string') {
++    if (FILESYSTEM_PATH_FIELDS.has(key)) return safePathLabel(value)
++    if (!URL_FIELDS.has(key) && !URL_SCHEME.test(value) && isAbsoluteFileSystemPath(value)) {
++      return safePathLabel(value)
++    }
++    return value
++  }
++  if (!value || typeof value !== 'object') return value
++
++  const prototype = Object.getPrototypeOf(value)
++  // 保留 Date、Buffer、Decimal 等非普通对象，避免改变响应字段类型。
++  if (prototype !== Object.prototype && prototype !== null) return value
++
++  const result: Record<string, any> = {}
++  for (const [entryKey, entryValue] of Object.entries(value)) {
++    result[entryKey] = sanitizeResponseValue(entryValue, entryKey)
++  }
++  return result
++}
++
++/**
++ * 分享解析响应统一经过这里：任何文件系统路径只以文件名返回。
++ * 前端分享/同步管理只使用名称、类型和 ID，不需要服务器绝对路径。
++ */
++export function sanitizeSharePayload<T>(payload: T): T {
++  return sanitizeResponseValue(payload) as T
++}
++
++/** 把章节图片绝对路径转换成相对章节目录的展示路径。 */
++export function relativeImagePaths(baseDirectory: string, files: string[]) {
++  return files.map((file) => {
++    const relative = path.relative(baseDirectory, file).split(path.sep).join('/')
++    if (
++      !relative ||
++      relative === '..' ||
++      relative.startsWith('../') ||
++      path.posix.isAbsolute(relative)
++    ) {
++      return safePathLabel(file)
++    }
++    return relative
++  })
++}
++
++export function shareAllowsMedia(share: ShareScopeRecord, mediaId: number) {
++  if (share.mediaId !== mediaId) return false
++  return share.shareType === 'media' || (share.shareType === 'manga' && Boolean(share.mangaId))
++}
++
++export function shareAllowsManga(
++  share: ShareScopeRecord,
++  manga: { mangaId: number; mediaId: number }
++) {
++  if (manga.mediaId !== share.mediaId) return false
++  if (share.shareType === 'media') return true
++  return share.shareType === 'manga' && share.mangaId === manga.mangaId
++}
++
++export function shareAllowsChapter(
++  share: ShareScopeRecord,
++  chapter: { mangaId: number; mediaId: number }
++) {
++  if (chapter.mediaId !== share.mediaId) return false
++  if (share.shareType === 'media') return true
++  return share.shareType === 'manga' && share.mangaId === chapter.mangaId
++}
++
++export function shareAvailability(share: ShareStateRecord, now = Date.now()) {
++  if (share.enable === 0) return 'disabled' as const
++  if (share.expires && new Date(share.expires).getTime() <= now) return 'expired' as const
++  if (share.shareType !== 'media' && share.shareType !== 'manga') return 'invalid' as const
++  if (share.shareType === 'manga' && !share.mangaId) return 'invalid' as const
++  return 'ok' as const
++}
+diff --git a/app/validators/share.ts b/app/validators/share.ts
+index 6bed6f7..e5dee58 100644
+--- a/app/validators/share.ts
++++ b/app/validators/share.ts
+@@ -70,8 +70,8 @@ export const analysisShareValidator = vine.compile(
+ // 分享解析: 章节列表
+ export const analysisChaptersShareValidator = vine.compile(
+   vine.object({
++    secret: vine.string().trim().minLength(1),
+     mangaId: vine.number().positive(),
+-    secret: vine.string().trim().optional(),
+     chapterId: vine.number().positive().optional(),
+   })
+ )
+@@ -79,6 +79,7 @@ export const analysisChaptersShareValidator = vine.compile(
+ // 分享解析: 章节图片
+ export const analysisImagesShareValidator = vine.compile(
+   vine.object({
++    secret: vine.string().trim().minLength(1),
+     chapterId: vine.number().positive(),
+   })
+ )
+@@ -86,6 +87,7 @@ export const analysisImagesShareValidator = vine.compile(
+ // 分享解析: 漫画列表
+ export const analysisMangasShareValidator = vine.compile(
+   vine.object({
++    secret: vine.string().trim().minLength(1),
+     mediaId: vine.number().positive(),
+   })
+ )
+diff --git a/tests/unit/media_file_access_service.spec.ts b/tests/unit/media_file_access_service.spec.ts
+new file mode 100644
+index 0000000..64dbd2c
+--- /dev/null
++++ b/tests/unit/media_file_access_service.spec.ts
+@@ -0,0 +1,80 @@
++import fs from 'node:fs'
++import os from 'node:os'
++import path from 'node:path'
++import { test } from '@japa/runner'
++import {
++  resolveLibraryRoot,
++  resolveRealFile,
++  userCanAccessMedia,
++} from '#services/media_file_access_service'
++
++test.group('media file access policy', () => {
++  test('checks role, global permission and per-media grants', ({ assert }) => {
++    assert.isTrue(userCanAccessMedia({ role: 'admin', mediaPermit: 'limit' }, 99))
++    assert.isTrue(userCanAccessMedia({ role: 'user', mediaPermit: 'all' }, 99))
++    assert.isTrue(userCanAccessMedia({ role: 'user', mediaPermit: 'limit', mediaLimit: [3, 8] }, 8))
++    assert.isTrue(
++      userCanAccessMedia(
++        { role: 'user', mediaPermit: 'limit', mediaPermissons: [{ mediaId: 5 }] },
++        5
++      )
++    )
++    assert.isFalse(userCanAccessMedia({ role: 'user', mediaPermit: 'limit', mediaLimit: [3] }, 8))
++    assert.isFalse(userCanAccessMedia(null, 1))
++  })
++
++  test('resolves symlinks to their real target so boundary checks cannot be fooled', async ({
++    assert,
++  }) => {
++    const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'smanga-file-access-'))
++    const inside = path.join(fixture, 'inside.png')
++    const outside = path.join(fixture, 'outside.txt')
++    const link = path.join(fixture, 'link.png')
++    fs.writeFileSync(inside, 'image')
++    fs.writeFileSync(outside, 'secret')
++    fs.symlinkSync(outside, link)
++
++    try {
++      const resolved = await resolveRealFile(link)
++      assert.isNotNull(resolved)
++      assert.equal(resolved!.realPath, fs.realpathSync(outside))
++      assert.equal(resolved!.stat.isFile(), true)
++      assert.isNull(await resolveRealFile(fixture))
++    } finally {
++      fs.rmSync(fixture, { recursive: true, force: true })
++    }
++  })
++})
++
++test.group('storage root media path boundaries', () => {
++  test('uses the pathContent directory instead of the whole storage root', async ({ assert }) => {
++    const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'smanga-storage-root-access-'))
++    const root = path.join(fixture, 'mount')
++    const mediaA = path.join(root, 'media-a')
++    const mediaB = path.join(root, 'media-b')
++    fs.mkdirSync(mediaA, { recursive: true })
++    fs.mkdirSync(mediaB, { recursive: true })
++    const record = {
++      pathId: 1,
++      mediaId: 2,
++      storageRootId: 3,
++      pathContent: 'media-a',
++      storageRoot: {
++        storageRootId: 3,
++        rootPath: root,
++        enabled: 1,
++        deleteFlag: 0,
++      },
++    }
++
++    try {
++      const resolved = await resolveLibraryRoot(record)
++      assert.isNotNull(resolved)
++      assert.equal(resolved!.realRoot, fs.realpathSync(mediaA))
++      assert.notEqual(resolved!.realRoot, fs.realpathSync(mediaB))
++      assert.isNull(await resolveLibraryRoot({ ...record, pathContent: '../escape' }))
++    } finally {
++      fs.rmSync(fixture, { recursive: true, force: true })
++    }
++  })
++})
+diff --git a/tests/unit/share_access_service.spec.ts b/tests/unit/share_access_service.spec.ts
+new file mode 100644
+index 0000000..3d83816
+--- /dev/null
++++ b/tests/unit/share_access_service.spec.ts
+@@ -0,0 +1,89 @@
++import { test } from '@japa/runner'
++import {
++  relativeImagePaths,
++  sanitizeSharePayload,
++  shareAllowsChapter,
++  shareAllowsManga,
++  shareAllowsMedia,
++  shareAvailability,
++} from '#services/share_access_service'
++
++test.group('share access and response boundaries', () => {
++  test('binds requests to the share media or manga scope', ({ assert }) => {
++    const mediaShare = { shareType: 'media', mediaId: 10, mangaId: null }
++    const mangaShare = { shareType: 'manga', mediaId: 10, mangaId: 7 }
++
++    assert.isTrue(shareAllowsMedia(mediaShare, 10))
++    assert.isFalse(shareAllowsMedia(mediaShare, 11))
++    assert.isTrue(shareAllowsManga(mediaShare, { mangaId: 8, mediaId: 10 }))
++    assert.isFalse(shareAllowsManga(mediaShare, { mangaId: 8, mediaId: 11 }))
++
++    assert.isTrue(shareAllowsMedia(mangaShare, 10))
++    assert.isTrue(shareAllowsManga(mangaShare, { mangaId: 7, mediaId: 10 }))
++    assert.isFalse(shareAllowsManga(mangaShare, { mangaId: 8, mediaId: 10 }))
++    assert.isTrue(shareAllowsChapter(mangaShare, { mangaId: 7, mediaId: 10 }))
++    assert.isFalse(shareAllowsChapter(mangaShare, { mangaId: 8, mediaId: 10 }))
++  })
++
++  test('rejects disabled, expired and incomplete shares', ({ assert }) => {
++    const base = { shareType: 'manga', mediaId: 1, mangaId: 2 }
++    const now = Date.now()
++    assert.equal(shareAvailability({ ...base, enable: 0, expires: null }, now), 'disabled')
++    assert.equal(
++      shareAvailability({ ...base, enable: 1, expires: new Date(now - 1000) }, now),
++      'expired'
++    )
++    assert.equal(
++      shareAvailability({ shareType: 'manga', mediaId: 1, mangaId: null, enable: 1 }, now),
++      'invalid'
++    )
++    assert.equal(
++      shareAvailability({ ...base, enable: 1, expires: new Date(now + 60_000) }, now),
++      'ok'
++    )
++  })
++
++  test('never exposes absolute filesystem paths in share responses', ({ assert }) => {
++    const payload = sanitizeSharePayload({
++      share: { link: 'http://localhost/api/analysis?secret=s', origin: 'http://localhost' },
++      media: {
++        mediaName: 'Library',
++        mediaCover: '/mnt/private/library/cover.jpg',
++      },
++      manga: {
++        mangaId: 1,
++        mangaPath: '/mnt/private/library/manga',
++        mangaCover: 'C:\\smanga\\poster\\cover.jpg',
++        outCovers: ['/mnt/private/library/manga/001.jpg'],
++        relativeCover: 'manga/cover.jpg',
++        nested: { chapterPath: '/mnt/private/library/manga/chapter' },
++      },
++      unix: '/etc/passwd',
++      timestamp: new Date('2026-12-15T00:00:00.000Z'),
++    })
++
++    assert.deepEqual(payload.media.mediaCover, 'cover.jpg')
++    assert.deepEqual(payload.manga, {
++      mangaId: 1,
++      mangaPath: 'manga',
++      mangaCover: 'cover.jpg',
++      outCovers: ['001.jpg'],
++      relativeCover: 'manga/cover.jpg',
++      nested: { chapterPath: 'chapter' },
++    })
++    assert.equal(payload.share.link, 'http://localhost/api/analysis?secret=s')
++    assert.equal(payload.unix, 'passwd')
++    assert.instanceOf(payload.timestamp, Date)
++  })
++
++  test('returns relative page names for analysis image lists', ({ assert }) => {
++    assert.deepEqual(
++      relativeImagePaths('/mnt/library/chapter', [
++        '/mnt/library/chapter/001.png',
++        '/mnt/library/chapter/sub/010.jpg',
++      ]),
++      ['001.png', 'sub/010.jpg']
++    )
++    assert.deepEqual(relativeImagePaths('/mnt/library/chapter', ['/etc/passwd']), ['passwd'])
++  })
++})

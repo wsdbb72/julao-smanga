@@ -1,0 +1,251 @@
+From d77425fb2174610bbbd63473a53e2fa98cd4ef77 Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 04:00:06 +0800
+Subject: [PATCH] fix(issue-9): force OPDS latest covering index scan on MySQL
+
+---
+ app/controllers/opds_controller.ts            | 116 ++++++++++++++++--
+ .../migration.sql                             |  27 ++++
+ prisma/mysql/schema.prisma                    |   2 +-
+ .../migration.sql                             |   4 +
+ prisma/pgsql/schema.prisma                    |   2 +-
+ .../migration.sql                             |   4 +
+ prisma/sqlite/schema.prisma                   |   2 +-
+ 7 files changed, 144 insertions(+), 13 deletions(-)
+ create mode 100644 prisma/mysql/migrations/20261216120000_manga_latest_covering_index/migration.sql
+ create mode 100644 prisma/pgsql/migrations/20261216120000_manga_latest_covering_index/migration.sql
+ create mode 100644 prisma/sqlite/migrations/20261216120000_manga_latest_covering_index/migration.sql
+
+diff --git a/app/controllers/opds_controller.ts b/app/controllers/opds_controller.ts
+index f80c9fa..4fa618a 100644
+--- a/app/controllers/opds_controller.ts
++++ b/app/controllers/opds_controller.ts
+@@ -15,6 +15,7 @@
+ import { activeManga, activeChapter } from '#services/library_visibility'
+ import type { HttpContext } from '@adonisjs/core/http'
+ import prisma from '#start/prisma'
++import { Prisma } from '@prisma/client'
+ import * as fs from 'fs'
+ import * as path from 'path'
+ import { createRequire } from 'module'
+@@ -105,6 +106,105 @@ function user_can_access_media(user: any, mediaId: number): boolean {
+   return ids.includes(mediaId)
+ }
+ 
++type OpdsLatestFilterIds = { mediaIds: number[]; pathIds: number[] }
++
++/**
++ * 用标量 mediaId/pathId 过滤替代 Prisma 自动生成的 media/path JOIN。
++ * 这样 /opds/latest 可以让 manga 作为唯一驱动表走 idxMangaLatest 顺序扫描。
++ */
++async function active_opds_filter_ids(user: any): Promise<OpdsLatestFilterIds> {
++  const isAdmin = user?.role === 'admin' || user?.mediaPermit === 'all'
++  const [mediaRows, pathRows] = await Promise.all([
++    prisma.media.findMany({ where: { deleteFlag: 0 }, select: { mediaId: true } }),
++    prisma.path.findMany({ where: { deleteFlag: 0 }, select: { pathId: true } }),
++  ])
++
++  const pathIds = pathRows
++    .map((row: any) => Number(row.pathId))
++    .filter((id: number) => Number.isSafeInteger(id) && id > 0)
++  const activeMediaIds = mediaRows
++    .map((row: any) => Number(row.mediaId))
++    .filter((id: number) => Number.isSafeInteger(id) && id > 0)
++
++  if (isAdmin) return { mediaIds: activeMediaIds, pathIds }
++
++  // 与旧 media_where_for_user 完全一致：普通用户按 mediaPermissons 过滤。
++  const permitted = new Set<number>()
++  for (const entry of user?.mediaPermissons || []) {
++    const id = Number(entry?.mediaId)
++    if (Number.isSafeInteger(id) && id > 0) permitted.add(id)
++  }
++  return { mediaIds: activeMediaIds.filter((id) => permitted.has(id)), pathIds }
++}
++
++/**
++ * OPDS 最近更新查询：
++ * - MySQL 使用 FORCE INDEX(idxMangaLatest) 强制以 manga 为驱动表；覆盖索引同时包含
++ *   mediaId/pathId，顺序扫 + LIMIT 提前终止，避免旧查询先扫 media/path 后 filesort。
++ * - PostgreSQL/SQLite 使用同样的标量过滤 + 覆盖索引，按 mangaId 批量取回完整行并保持顺序。
++ */
++async function query_opds_latest(user: any, skip: number, take: number) {
++  const { mediaIds, pathIds } = await active_opds_filter_ids(user)
++  if (!mediaIds.length || !pathIds.length) return { list: [] as any[], count: 0 }
++
++  const client = String((get_config() as any)?.sql?.client || '').toLowerCase()
++  const isMysql = client === 'mysql' || client === 'mariadb'
++
++  if (isMysql) {
++    const [idRows, countRows] = await Promise.all([
++      prisma.$queryRaw<Array<{ mangaId: number | bigint }>>(Prisma.sql`
++        SELECT m.\`mangaId\` AS \`mangaId\`
++        FROM \`manga\` AS m FORCE INDEX (\`idxMangaLatest\`)
++        WHERE m.\`deleteFlag\` = 0
++          AND m.\`mediaId\` IN (${Prisma.join(mediaIds)})
++          AND m.\`pathId\` IN (${Prisma.join(pathIds)})
++        ORDER BY m.\`chapterUpdate\` DESC, m.\`updateTime\` DESC
++        LIMIT ${take} OFFSET ${skip}
++      `),
++      prisma.$queryRaw<Array<{ total: number | bigint }>>(Prisma.sql`
++        SELECT COUNT(*) AS \`total\`
++        FROM \`manga\` AS m FORCE INDEX (\`idxMangaLatest\`)
++        WHERE m.\`deleteFlag\` = 0
++          AND m.\`mediaId\` IN (${Prisma.join(mediaIds)})
++          AND m.\`pathId\` IN (${Prisma.join(pathIds)})
++      `),
++    ])
++    const ids = idRows
++      .map((row) => Number(row.mangaId))
++      .filter((id) => Number.isSafeInteger(id) && id > 0)
++    const count = Number(countRows[0]?.total ?? 0)
++    if (!ids.length) return { list: [] as any[], count }
++
++    const rows = await prisma.manga.findMany({ where: { mangaId: { in: ids }, deleteFlag: 0 } })
++    const byId = new Map(rows.map((row: any) => [Number(row.mangaId), row]))
++    return { list: ids.map((id) => byId.get(id)).filter(Boolean), count }
++  }
++
++  const where = {
++    deleteFlag: 0,
++    mediaId: { in: mediaIds },
++    pathId: { in: pathIds },
++  }
++  const [idRows, count] = await Promise.all([
++    prisma.manga.findMany({
++      where,
++      select: { mangaId: true },
++      skip,
++      take,
++      orderBy: [{ chapterUpdate: 'desc' }, { updateTime: 'desc' }],
++    }),
++    prisma.manga.count({ where }),
++  ])
++  const ids = idRows
++    .map((row: any) => Number(row.mangaId))
++    .filter((id: number) => Number.isSafeInteger(id) && id > 0)
++  if (!ids.length) return { list: [] as any[], count }
++
++  const rows = await prisma.manga.findMany({ where: { mangaId: { in: ids }, deleteFlag: 0 } })
++  const byId = new Map(rows.map((row: any) => [Number(row.mangaId), row]))
++  return { list: ids.map((id) => byId.get(id)).filter(Boolean), count }
++}
++
+ // ----------------------------------------------------------------------------
+ // 复用的 feed/entry 构造器
+ // ----------------------------------------------------------------------------
+@@ -378,16 +478,12 @@ export default class OpdsController {
+     const page = positive_page(request.input('page', 1))
+     const skip = (page - 1) * ps
+ 
+-    const where = { ...activeManga, ...media_where_for_user(user) }
+-    const [list, count] = await Promise.all([
+-      prisma.manga.findMany({
+-        where,
+-        skip,
+-        take: ps,
+-        orderBy: [{ chapterUpdate: 'desc' }, { updateTime: 'desc' }],
+-      }),
+-      prisma.manga.count({ where }),
+-    ])
++    const startedAt = Date.now()
++    const { list, count } = await query_opds_latest(user, skip, ps)
++    const costMs = Date.now() - startedAt
++    if (costMs > 1000) {
++      console.warn(`[opds/latest] slow query ${costMs}ms page=${page} skip=${skip} take=${ps}`)
++    }
+ 
+     const entries = list.map((m: any) => manga_to_entry(base, m))
+     const feed = make_paginated_feed({
+diff --git a/prisma/mysql/migrations/20261216120000_manga_latest_covering_index/migration.sql b/prisma/mysql/migrations/20261216120000_manga_latest_covering_index/migration.sql
+new file mode 100644
+index 0000000..932fbd3
+--- /dev/null
++++ b/prisma/mysql/migrations/20261216120000_manga_latest_covering_index/migration.sql
+@@ -0,0 +1,27 @@
++-- /opds/latest 需要以 manga 为驱动表，并用 mediaId/pathId 过滤。
++-- 将 idxMangaLatest 扩展为覆盖索引，避免回表与 filesort；迁移可重复执行。
++SET @idx_exists = (
++  SELECT COUNT(*) FROM information_schema.statistics
++  WHERE table_schema = DATABASE() AND table_name = 'manga' AND index_name = 'idxMangaLatest'
++);
++SET @idx_cols = (
++  SELECT COUNT(DISTINCT column_name) FROM information_schema.statistics
++  WHERE table_schema = DATABASE() AND table_name = 'manga' AND index_name = 'idxMangaLatest'
++    AND column_name IN ('deleteFlag', 'chapterUpdate', 'updateTime', 'mediaId', 'pathId')
++);
++SET @ddl = IF(
++  @idx_exists > 0 AND @idx_cols < 5,
++  'ALTER TABLE `manga` DROP INDEX `idxMangaLatest`',
++  'SELECT 1'
++);
++PREPARE drop_latest_index FROM @ddl;
++EXECUTE drop_latest_index;
++DEALLOCATE PREPARE drop_latest_index;
++SET @ddl = IF(
++  @idx_cols = 5,
++  'SELECT 1',
++  'CREATE INDEX `idxMangaLatest` ON `manga` (`deleteFlag`, `chapterUpdate`, `updateTime`, `mediaId`, `pathId`)'
++);
++PREPARE add_latest_index FROM @ddl;
++EXECUTE add_latest_index;
++DEALLOCATE PREPARE add_latest_index;
+diff --git a/prisma/mysql/schema.prisma b/prisma/mysql/schema.prisma
+index 106e897..bcf9444 100644
+--- a/prisma/mysql/schema.prisma
++++ b/prisma/mysql/schema.prisma
+@@ -204,7 +204,7 @@ model manga {
+ 
+   @@unique([pathId, mangaPath], map: "uniqueMangaPath")
+   @@index([mediaId], map: "mangaMediaId")
+-  @@index([deleteFlag, chapterUpdate, updateTime], map: "idxMangaLatest")
++  @@index([deleteFlag, chapterUpdate, updateTime, mediaId, pathId], map: "idxMangaLatest")
+ }
+ 
+ model mangaScanState {
+diff --git a/prisma/pgsql/migrations/20261216120000_manga_latest_covering_index/migration.sql b/prisma/pgsql/migrations/20261216120000_manga_latest_covering_index/migration.sql
+new file mode 100644
+index 0000000..2124a61
+--- /dev/null
++++ b/prisma/pgsql/migrations/20261216120000_manga_latest_covering_index/migration.sql
+@@ -0,0 +1,4 @@
++-- /opds/latest 需要以 manga 为驱动表，并用 mediaId/pathId 过滤。
++-- 将 idxMangaLatest 扩展为覆盖索引，避免回表与 filesort；迁移可重复执行。
++DROP INDEX IF EXISTS "idxMangaLatest";
++CREATE INDEX IF NOT EXISTS "idxMangaLatest" ON "manga"("deleteFlag", "chapterUpdate", "updateTime", "mediaId", "pathId");
+diff --git a/prisma/pgsql/schema.prisma b/prisma/pgsql/schema.prisma
+index b2bb907..01190b9 100644
+--- a/prisma/pgsql/schema.prisma
++++ b/prisma/pgsql/schema.prisma
+@@ -204,7 +204,7 @@ model manga {
+ 
+   @@unique([pathId, mangaPath], map: "uniqueMangaPath")
+   @@index([mediaId], map: "mangaMediaId")
+-  @@index([deleteFlag, chapterUpdate, updateTime], map: "idxMangaLatest")
++  @@index([deleteFlag, chapterUpdate, updateTime, mediaId, pathId], map: "idxMangaLatest")
+ }
+ 
+ model mangaScanState {
+diff --git a/prisma/sqlite/migrations/20261216120000_manga_latest_covering_index/migration.sql b/prisma/sqlite/migrations/20261216120000_manga_latest_covering_index/migration.sql
+new file mode 100644
+index 0000000..2124a61
+--- /dev/null
++++ b/prisma/sqlite/migrations/20261216120000_manga_latest_covering_index/migration.sql
+@@ -0,0 +1,4 @@
++-- /opds/latest 需要以 manga 为驱动表，并用 mediaId/pathId 过滤。
++-- 将 idxMangaLatest 扩展为覆盖索引，避免回表与 filesort；迁移可重复执行。
++DROP INDEX IF EXISTS "idxMangaLatest";
++CREATE INDEX IF NOT EXISTS "idxMangaLatest" ON "manga"("deleteFlag", "chapterUpdate", "updateTime", "mediaId", "pathId");
+diff --git a/prisma/sqlite/schema.prisma b/prisma/sqlite/schema.prisma
+index 3bfe772..c6f2053 100644
+--- a/prisma/sqlite/schema.prisma
++++ b/prisma/sqlite/schema.prisma
+@@ -204,7 +204,7 @@ model manga {
+ 
+   @@unique([pathId, mangaPath], map: "uniqueMangaPath")
+   @@index([mediaId], map: "mangaMediaId")
+-  @@index([deleteFlag, chapterUpdate, updateTime], map: "idxMangaLatest")
++  @@index([deleteFlag, chapterUpdate, updateTime, mediaId, pathId], map: "idxMangaLatest")
+ }
+ 
+ model mangaScanState {

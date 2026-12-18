@@ -1,0 +1,457 @@
+From 85bf1becfb99d8e4457b3a847885fbdd835db6e5 Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:08:59 +0800
+Subject: [PATCH] feat(issue-13): add ETag conditional requests to OPDS feeds
+
+---
+ app/controllers/opds_controller.ts | 82 ++++++++++++++++++++----------
+ app/utils/http_etag.ts             | 32 ++++++++++++
+ app/utils/opds.ts                  | 36 +++++++++++--
+ tests/unit/http_etag.spec.ts       | 26 ++++++++++
+ tests/unit/opds_utils.spec.ts      | 49 +++++++++++++++++-
+ 5 files changed, 193 insertions(+), 32 deletions(-)
+ create mode 100644 app/utils/http_etag.ts
+ create mode 100644 tests/unit/http_etag.spec.ts
+
+diff --git a/app/controllers/opds_controller.ts b/app/controllers/opds_controller.ts
+index 60bc740..d0d8b60 100644
+--- a/app/controllers/opds_controller.ts
++++ b/app/controllers/opds_controller.ts
+@@ -34,11 +34,14 @@ import {
+   render_feed,
+   render_entry,
+   xml_escape,
++  latest_updated,
++  OPDS_FALLBACK_UPDATED,
+ } from '#utils/opds'
+ import { is_img, get_config } from '#utils/index'
+ import { mark_module_loaded, record_first_request_phase } from '#utils/request_timing'
+ import { resolveLibraryFileRecord } from '#services/library_file_response'
+ import { getPseThumbnail } from '#services/pse_cache_service'
++import { if_none_match_matches, strong_etag } from '#utils/http_etag'
+ import {
+   authorizeImageFile,
+   listChapterImages,
+@@ -70,15 +73,36 @@ function positive_page(value: unknown): number {
+   return Number.isSafeInteger(page) && page >= 1 ? page : 1
+ }
+ 
+-/** 统一发送 Atom XML 响应 */
+-function send_xml(response: any, xml: string, type: string = OPDS_NAV_TYPE) {
++/**
++ * 统一发送 Atom XML 响应（Issue #13：ETag + 条件请求）。
++ *
++ * - 使用最终 XML 内容生成强 ETag，内容包含 base URL、分页参数与按当前用户可见集过滤后的
++ *   条目，因此不同用户/可见集不会得到同一个 ETag。
++ * - If-None-Match（含 `*`、弱 ETag、多值列表）匹配时返回 304，无响应体；即使客户端同时
++ *   发送 `Cache-Control: no-cache` 也按 If-None-Match 正常命中 304。
++ * - 304 与 200 保持一致的 `Cache-Control`、`ETag` 与 `Vary` 头。
++ * - `Vary: Authorization` 提示共享缓存按 Basic Auth 用户区分（响应也带 `Cache-Control: no-cache`）。
++ */
++function send_xml(
++  request: any,
++  response: any,
++  xml: string,
++  type: string = OPDS_NAV_TYPE,
++  cacheControl: string = 'no-cache'
++) {
++  const etag = strong_etag(xml)
++  response.header('ETag', etag)
++  response.header('Cache-Control', cacheControl)
++  response.header('Vary', 'Authorization')
++  if (if_none_match_matches(request.header('if-none-match'), etag)) {
++    return response.status(304).send('')
++  }
+   response.header('Content-Type', `${type}; charset=utf-8`)
+-  response.header('Cache-Control', 'no-cache')
+   return response.send(xml)
+ }
+ 
+ /** 发送独立 entry XML (单条 entry 页面) */
+-function send_entry_xml(response: any, entry: OpdsEntry) {
++function send_entry_xml(request: any, response: any, entry: OpdsEntry) {
+   const head = '<?xml version="1.0" encoding="UTF-8"?>\n'
+   const root =
+     '<entry xmlns="http://www.w3.org/2005/Atom"' +
+@@ -89,7 +113,7 @@ function send_entry_xml(response: any, entry: OpdsEntry) {
+     .replace(/^<entry>\n/, '')
+     .replace(/\n<\/entry>$/, '')
+   const xml = head + root + body + '\n</entry>'
+-  return send_xml(response, xml, OPDS_ENTRY_TYPE)
++  return send_xml(request, response, xml, OPDS_ENTRY_TYPE)
+ }
+ 
+ /** 用户对媒体库的访问过滤条件 */
+@@ -234,7 +258,7 @@ function manga_to_entry(base: string, m: any): OpdsEntry {
+   return {
+     id: opds_url(base, `/opds/manga/${m.mangaId}`),
+     title: m.title || m.mangaName,
+-    updated: m.chapterUpdate || m.updateTime || m.createTime || new Date(),
++    updated: m.chapterUpdate || m.updateTime || m.createTime || OPDS_FALLBACK_UPDATED,
+     authors: m.author ? [{ name: m.author }] : undefined,
+     summary: m.describe || undefined,
+     issued: m.publishDate ? new Date(m.publishDate).toISOString().slice(0, 10) : undefined,
+@@ -282,7 +306,7 @@ function make_paginated_feed(a: PaginatedFeedArgs): OpdsFeed {
+     title: a.title,
+     subtitle: a.subtitle,
+     kind: 'acquisition',
+-    updated: new Date(),
++    updated: latest_updated(a.entries),
+     totalResults: a.count,
+     itemsPerPage: a.ps,
+     startIndex: a.skip + 1,
+@@ -299,7 +323,7 @@ export default class OpdsController {
+   /** 根 catalog: 提供进入媒体库列表的入口 */
+   public async root({ request, response }: HttpContext) {
+     const base = opds_base_url(request)
+-    const now = new Date()
++    const now = OPDS_FALLBACK_UPDATED
+ 
+     const feed: OpdsFeed = {
+       id: opds_url(base, '/opds'),
+@@ -373,7 +397,7 @@ export default class OpdsController {
+       ],
+     }
+ 
+-    return send_xml(response, render_feed(feed), OPDS_NAV_TYPE)
++    return send_xml(request, response, render_feed(feed), OPDS_NAV_TYPE)
+   }
+ 
+   /**
+@@ -391,9 +415,13 @@ export default class OpdsController {
+       `  <Url type="${OPDS_ACQ_TYPE}"` +
+       `       template="${opds_url(base, '/opds/search?q={searchTerms}&amp;page={startPage?}')}"/>\n` +
+       '</OpenSearchDescription>\n'
+-    response.header('Content-Type', 'application/opensearchdescription+xml; charset=utf-8')
+-    response.header('Cache-Control', 'public, max-age=3600')
+-    return response.send(xml)
++    return send_xml(
++      request,
++      response,
++      xml,
++      'application/opensearchdescription+xml',
++      'public, max-age=3600'
++    )
+   }
+ 
+   /** 搜索漫画 (按 title / mangaName / subTitle / author 模糊) */
+@@ -461,14 +489,14 @@ export default class OpdsController {
+       id: opds_url(base, `/opds/search?q=${qEncoded}`),
+       title: q ? `搜索: ${q}` : '搜索',
+       kind: 'acquisition',
+-      updated: new Date(),
++      updated: latest_updated(entries),
+       totalResults: count,
+       itemsPerPage: ps,
+       startIndex: skip + 1,
+       links: feedLinks,
+       entries,
+     }
+-    return send_xml(response, render_feed(feed), OPDS_ACQ_TYPE)
++    return send_xml(request, response, render_feed(feed), OPDS_ACQ_TYPE)
+   }
+ 
+   /** 最近更新的漫画 (按 updateTime 倒序) */
+@@ -502,7 +530,7 @@ export default class OpdsController {
+     })
+     const xml = render_feed(feed)
+     record_first_request_phase('opds_latest_render_ms', Date.now() - renderStartedAt)
+-    return send_xml(response, xml, OPDS_ACQ_TYPE)
++    return send_xml(request, response, xml, OPDS_ACQ_TYPE)
+   }
+ 
+   /** 我的收藏 (漫画维度) */
+@@ -551,7 +579,7 @@ export default class OpdsController {
+       skip,
+       entries,
+     })
+-    return send_xml(response, render_feed(feed), OPDS_ACQ_TYPE)
++    return send_xml(request, response, render_feed(feed), OPDS_ACQ_TYPE)
+   }
+ 
+   /** 媒体库列表 */
+@@ -565,7 +593,7 @@ export default class OpdsController {
+     const entries: OpdsEntry[] = list.map((m: any) => ({
+       id: opds_url(base, `/opds/libraries/${m.mediaId}`),
+       title: m.mediaName,
+-      updated: m.updateTime || new Date(),
++      updated: m.updateTime || m.createTime || OPDS_FALLBACK_UPDATED,
+       summary: `${m.mediaType || ''} ${m.sourceWebsite || ''}`.trim() || undefined,
+       links: [
+         {
+@@ -580,7 +608,7 @@ export default class OpdsController {
+       id: opds_url(base, '/opds/libraries'),
+       title: '媒体库',
+       kind: 'navigation',
+-      updated: new Date(),
++      updated: latest_updated(entries),
+       links: [
+         { rel: 'self', href: opds_url(base, '/opds/libraries'), type: OPDS_NAV_TYPE },
+         { rel: 'start', href: opds_url(base, '/opds'), type: OPDS_NAV_TYPE },
+@@ -589,7 +617,7 @@ export default class OpdsController {
+       entries,
+     }
+ 
+-    return send_xml(response, render_feed(feed), OPDS_NAV_TYPE)
++    return send_xml(request, response, render_feed(feed), OPDS_NAV_TYPE)
+   }
+ 
+   /** 某媒体库下的漫画列表 (分页) */
+@@ -644,7 +672,7 @@ export default class OpdsController {
+       return {
+         id: opds_url(base, `/opds/manga/${m.mangaId}`),
+         title: m.title || m.mangaName,
+-        updated: m.updateTime || m.createTime || new Date(),
++        updated: m.updateTime || m.createTime || OPDS_FALLBACK_UPDATED,
+         authors: m.author ? [{ name: m.author }] : undefined,
+         summary: m.describe || undefined,
+         issued: m.publishDate ? new Date(m.publishDate).toISOString().slice(0, 10) : undefined,
+@@ -691,7 +719,7 @@ export default class OpdsController {
+       id: opds_url(base, `/opds/libraries/${mediaId}`),
+       title: media.mediaName,
+       kind: 'acquisition',
+-      updated: new Date(),
++      updated: latest_updated(entries),
+       totalResults: count,
+       itemsPerPage: ps,
+       startIndex: skip + 1,
+@@ -699,7 +727,7 @@ export default class OpdsController {
+       entries,
+     }
+ 
+-    return send_xml(response, render_feed(feed), OPDS_ACQ_TYPE)
++    return send_xml(request, response, render_feed(feed), OPDS_ACQ_TYPE)
+   }
+ 
+   /** 某漫画下的章节列表 (分页) */
+@@ -771,7 +799,7 @@ export default class OpdsController {
+       return {
+         id: opds_url(base, `/opds/chapter/${c.chapterId}`),
+         title: c.chapterName,
+-        updated: c.updateTime || c.createTime || new Date(),
++        updated: c.updateTime || c.createTime || OPDS_FALLBACK_UPDATED,
+         summary: c.subTitle || undefined,
+         links,
+       }
+@@ -821,7 +849,7 @@ export default class OpdsController {
+       title: manga.title || manga.mangaName,
+       subtitle: manga.author || undefined,
+       kind: 'acquisition',
+-      updated: new Date(),
++      updated: latest_updated(entries),
+       totalResults: count,
+       itemsPerPage: ps,
+       startIndex: skip + 1,
+@@ -833,7 +861,7 @@ export default class OpdsController {
+     // 引用 xml_escape 仅为消除未使用警告 (将作为 todo: 用于自定义渲染)
+     void xml_escape
+ 
+-    return send_xml(response, render_feed(feed), OPDS_ACQ_TYPE)
++    return send_xml(request, response, render_feed(feed), OPDS_ACQ_TYPE)
+   }
+ 
+   /** 单章节 entry */
+@@ -879,12 +907,12 @@ export default class OpdsController {
+     const entry: OpdsEntry = {
+       id: opds_url(base, `/opds/chapter/${chapterId}`),
+       title: chapter.chapterName,
+-      updated: chapter.updateTime || chapter.createTime || new Date(),
++      updated: chapter.updateTime || chapter.createTime || OPDS_FALLBACK_UPDATED,
+       summary: chapter.subTitle || undefined,
+       links,
+     }
+ 
+-    return send_entry_xml(response, entry)
++    return send_entry_xml(request, response, entry)
+   }
+ 
+   // --------------------------------------------------------------------------
+diff --git a/app/utils/http_etag.ts b/app/utils/http_etag.ts
+new file mode 100644
+index 0000000..b2da3e5
+--- /dev/null
++++ b/app/utils/http_etag.ts
+@@ -0,0 +1,32 @@
++import { createHash } from 'node:crypto'
++
++/**
++ * 基于响应内容生成强 ETag（sha256 前 32 位十六进制，带双引号）。
++ * 同一内容必须得到完全相同的 ETag，内容任意变化则 ETag 变化。
++ */
++export function strong_etag(content: string | Buffer): string {
++  return `"${createHash('sha256').update(content).digest('hex').slice(0, 32)}"`
++}
++
++/**
++ * 判断请求的 If-None-Match 是否匹配给定 ETag。
++ *
++ * 按 RFC 9110 §13.1.2 使用弱比较：忽略 `W/` 前缀，支持 `*`、逗号分隔的多值列表
++ * 以及重复请求头数组。这里只看 If-None-Match 本身，不受请求 Cache-Control: no-cache
++ * 影响：客户端带 `Cache-Control: no-cache` + 匹配的 If-None-Match 时仍可得到 304。
++ */
++export function if_none_match_matches(
++  header: string | string[] | null | undefined,
++  etag: string
++): boolean {
++  if (!header) return false
++  const raw = Array.isArray(header) ? header.join(', ') : String(header)
++  const target = String(etag || '').trim().replace(/^[Ww]\//, '')
++  if (!target) return false
++  const tokens = raw.match(/(?:[Ww]\/)?"[^"]*"|\*/g) || []
++  for (const token of tokens) {
++    if (token === '*') return true
++    if (token.replace(/^[Ww]\//, '') === target) return true
++  }
++  return false
++}
+diff --git a/app/utils/opds.ts b/app/utils/opds.ts
+index 944d5ac..c27f1cd 100644
+--- a/app/utils/opds.ts
++++ b/app/utils/opds.ts
+@@ -102,15 +102,43 @@ export function xml_escape(str: any): string {
+     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+ }
+ 
+-/** 将 Date 或 ISO 字符串格式化为 Atom 要求的 RFC3339 格式 */
++/**
++ * 缺少数据更新时间时使用的确定性兜底时间。
++ *
++ * OPDS feed 使用最终 XML 内容哈希作为 ETag，相同数据必须渲染出逐字节一致的响应，
++ * 因此这里不能回退到 `new Date()`，否则每次请求的 ETag 都会变化，条件请求永远无法命中 304。
++ */
++export const OPDS_FALLBACK_UPDATED = new Date('1970-01-01T00:00:00.000Z')
++const OPDS_FALLBACK_ISO = OPDS_FALLBACK_UPDATED.toISOString()
++
++/** 将 Date 或 ISO 字符串格式化为 Atom 要求的 RFC3339 格式（非法/缺失值使用确定性兜底） */
+ export function atom_date(d: Date | string | null | undefined): string {
+-  if (!d) return new Date().toISOString()
+-  if (d instanceof Date) return d.toISOString()
++  if (!d) return OPDS_FALLBACK_ISO
++  if (d instanceof Date) {
++    return isNaN(d.getTime()) ? OPDS_FALLBACK_ISO : d.toISOString()
++  }
+   const parsed = new Date(d)
+-  if (isNaN(parsed.getTime())) return new Date().toISOString()
++  if (isNaN(parsed.getTime())) return OPDS_FALLBACK_ISO
+   return parsed.toISOString()
+ }
+ 
++/**
++ * 取一组 entry 中最新的有效更新时间，用于 feed 顶层 `<updated>`。
++ * 没有有效时间时返回确定性兜底时间，保证同一数据集渲染结果稳定（ETag 可命中）。
++ */
++export function latest_updated(
++  entries: ReadonlyArray<{ updated?: Date | string | null }> | null | undefined
++): Date {
++  let newest: number | null = null
++  for (const entry of entries || []) {
++    const value = entry?.updated
++    if (!value) continue
++    const time = value instanceof Date ? value.getTime() : new Date(value).getTime()
++    if (Number.isFinite(time) && (newest === null || time > newest)) newest = time
++  }
++  return newest === null ? OPDS_FALLBACK_UPDATED : new Date(newest)
++}
++
+ // ----------------------------------------------------------------------------
+ // 类型定义
+ // ----------------------------------------------------------------------------
+diff --git a/tests/unit/http_etag.spec.ts b/tests/unit/http_etag.spec.ts
+new file mode 100644
+index 0000000..a9525bf
+--- /dev/null
++++ b/tests/unit/http_etag.spec.ts
+@@ -0,0 +1,26 @@
++import { test } from '@japa/runner'
++import { if_none_match_matches, strong_etag } from '#utils/http_etag'
++
++test.group('HTTP ETag helpers', () => {
++  test('builds deterministic strong ETags from response content', ({ assert }) => {
++    const first = strong_etag('<feed>one</feed>')
++    assert.equal(first, strong_etag('<feed>one</feed>'))
++    assert.match(first, /^"[0-9a-f]{32}"$/)
++    assert.notEqual(first, strong_etag('<feed>two</feed>'))
++    assert.equal(strong_etag(Buffer.from('x')), strong_etag('x'))
++  })
++
++  test('matches If-None-Match with weak comparison, lists, wildcard and arrays', ({ assert }) => {
++    const etag = strong_etag('<feed/>')
++    assert.isTrue(if_none_match_matches(etag, etag))
++    assert.isTrue(if_none_match_matches(`W/${etag}`, etag))
++    assert.isTrue(if_none_match_matches(`"other", ${etag} , "third"`, etag))
++    assert.isTrue(if_none_match_matches('*', etag))
++    assert.isTrue(if_none_match_matches(['"other"', `W/${etag}`], etag))
++    assert.isFalse(if_none_match_matches('"other"', etag))
++    assert.isFalse(if_none_match_matches(`W/"other"`, etag))
++    assert.isFalse(if_none_match_matches(undefined, etag))
++    assert.isFalse(if_none_match_matches('', etag))
++    assert.isFalse(if_none_match_matches('garbage', etag))
++  })
++})
+diff --git a/tests/unit/opds_utils.spec.ts b/tests/unit/opds_utils.spec.ts
+index 5269f84..65d0ea8 100644
+--- a/tests/unit/opds_utils.spec.ts
++++ b/tests/unit/opds_utils.spec.ts
+@@ -4,6 +4,8 @@ import {
+   chapter_mime,
+   download_mime_for_chapter,
+   image_mime,
++  latest_updated,
++  OPDS_FALLBACK_UPDATED,
+   opds_url,
+   render_feed,
+   xml_escape,
+@@ -16,7 +18,52 @@ test.group('OPDS feed/XML utilities', () => {
+       'A &amp; B &lt;tag attr=&quot;x&quot;&gt; &apos;y&apos; '
+     )
+     assert.equal(atom_date(new Date('2026-12-15T00:00:00.000Z')), '2026-12-15T00:00:00.000Z')
+-    assert.match(atom_date('not-a-date'), /^\d{4}-\d{2}-\d{2}T/)
++    assert.equal(atom_date(undefined), '1970-01-01T00:00:00.000Z')
++    assert.equal(atom_date('not-a-date'), '1970-01-01T00:00:00.000Z')
++    assert.equal(atom_date(new Date(NaN)), '1970-01-01T00:00:00.000Z')
++  })
++
++  test('renders stable feeds for ETag / conditional requests', ({ assert }) => {
++    assert.equal(latest_updated([]), OPDS_FALLBACK_UPDATED)
++    assert.equal(latest_updated(undefined), OPDS_FALLBACK_UPDATED)
++    assert.equal(
++      latest_updated([
++        { updated: '2026-12-15T00:00:00.000Z' },
++        { updated: new Date('2026-12-16T01:02:03.456Z') },
++        { updated: 'not-a-date' },
++        { updated: undefined },
++      ]).toISOString(),
++      '2026-12-16T01:02:03.456Z'
++    )
++
++    const build = () => {
++      const entries = [
++        {
++          id: 'http://smanga.test/opds/chapter/1',
++          title: 'Chapter 1',
++          updated: undefined,
++          links: [],
++        },
++        {
++          id: 'http://smanga.test/opds/chapter/2',
++          title: 'Chapter 2',
++          updated: new Date('2026-12-16T01:02:03.456Z'),
++          links: [],
++        },
++      ]
++      return render_feed({
++        id: 'http://smanga.test/opds/manga/1',
++        title: 'Manga',
++        kind: 'acquisition',
++        updated: latest_updated(entries),
++        links: [],
++        entries,
++      })
++    }
++
++    assert.equal(build(), build())
++    assert.include(build(), '<updated>2026-12-16T01:02:03.456Z</updated>')
++    assert.include(build(), '<updated>1970-01-01T00:00:00.000Z</updated>')
+   })
+ 
+   test('renders a well-formed acquisition feed with OpenSearch and PSE fields', ({ assert }) => {

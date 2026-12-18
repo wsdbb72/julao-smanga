@@ -1,0 +1,199 @@
+From a117968dd4fec9ffdccbb9d8f83cb8a79baf2ee3 Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 02:12:36 +0800
+Subject: [PATCH] feat(issue-15): parse explicit manga volume numbers
+
+---
+ app/services/scan_manga_job.ts  |  16 +----
+ app/utils/manga_number.ts       | 101 ++++++++++++++++++++++++++++++++
+ tests/unit/manga_number.spec.ts |  39 ++++++++++++
+ 3 files changed, 143 insertions(+), 13 deletions(-)
+ create mode 100644 app/utils/manga_number.ts
+ create mode 100644 tests/unit/manga_number.spec.ts
+
+diff --git a/app/services/scan_manga_job.ts b/app/services/scan_manga_job.ts
+index 9db0d11..b21dc07 100644
+--- a/app/services/scan_manga_job.ts
++++ b/app/services/scan_manga_job.ts
+@@ -16,6 +16,7 @@ import { S } from '../utils/convertText.js'
+ import { count_zip_images, extract_metadata } from '#utils/unzip'
+ import { archiveTypeFromPath, isZipContainerPath } from '#utils/archive_types'
+ import { extract_chapter_number } from '#utils/chapter_number'
++import { extract_manga_number } from '#utils/manga_number'
+ import { error_log, insert_manga_scan_log } from '#utils/log'
+ import { path as sqlPathType, media as sqlMediaType } from '@prisma/client'
+ import { metaKeyType } from '../type/index.js'
+@@ -1197,19 +1198,8 @@ export default class ScanMangaJob {
+   }
+ 
+   manga_number(mangaName: string, width: number = 3) {
+-    // 使用正则表达式匹配数字部分及其后面可能的符号 (., -, _)
+-    const match = mangaName.match(/(\d+[\.\-_]*\d*)/)
+-
+-    if (!match) {
+-      return ''
+-    }
+-
+-    const [_, numPart] = match
+-
+-    // 将数字部分进行补位，保留符号部分
+-    const paddedNumPart = numPart.replace(/^(\d+)/, (match) => match.padStart(width, '0'))
+-
+-    return paddedNumPart
++    // 仅解析显式卷号（Vol.12 / 第3卷 / 12卷 等）；解析失败保持为空，不做任意数字猜测。
++    return extract_manga_number(mangaName, width) ?? ''
+   }
+ 
+   isDirectory(filePath: string) {
+diff --git a/app/utils/manga_number.ts b/app/utils/manga_number.ts
+new file mode 100644
+index 0000000..92bc4f6
+--- /dev/null
++++ b/app/utils/manga_number.ts
+@@ -0,0 +1,101 @@
++/**
++ * 从漫画标题/目录名提取卷号，供扫描与历史数据回填共用。
++ *
++ * 只认显式卷号标记，不做“标题里第一个数字就是卷号”的猜测，避免把年份、
++ * 话数、版本号写进 mangaNumber：
++ *   - Vol.12 / Vol 12 / Volume.03 / VOL12
++ *   - 第12卷 / 第 12 巻 / 第一卷 / 第十二巻
++ *   - 12卷 / 12 巻 / 【01卷】
++ *   - 卷01 / 巻 2
++ *
++ * 返回保留小数部分、整数部分补零的字符串（默认 3 位，如 Vol.1 → 001）；
++ * 找不到显式卷号时返回 null，由调用方保持 mangaNumber 为空。
++ */
++const ISO_DATE_RE = /(?:19|20)\d{2}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}/g
++const NUMBER_PART = String.raw`\d+(?:\.\d+)?`
++const CHINESE_NUMBER_RE = /^[零〇一二两三四五六七八九十百千]+$/
++
++const ARABIC_PATTERNS = [
++  // 第12卷 / 第 12 巻
++  new RegExp(String.raw`第\s*(${NUMBER_PART})\s*[卷巻]`),
++  // Vol.12 / Volume 3 / VOL01（避免命中单词内部的 vol）
++  new RegExp(String.raw`(?:^|[^A-Za-z])vol(?:ume)?\.?\s*(${NUMBER_PART})`, 'i'),
++  // 12卷 / 【01卷】 / 12 巻
++  new RegExp(String.raw`(${NUMBER_PART})\s*[卷巻]`),
++  // 卷01 / 巻 2
++  new RegExp(String.raw`[卷巻]\s*(${NUMBER_PART})`),
++]
++
++const CHINESE_PATTERNS = [
++  // 第一卷 / 第十二巻
++  /第\s*([零〇一二两三四五六七八九十百千]+)\s*[卷巻]/,
++  // 【一卷】这类括号形式仅在带卷字时匹配（见 Chinese+卷 模式）
++  /([零〇一二两三四五六七八九十百千]+)\s*[卷巻]/,
++]
++
++const CHINESE_DIGITS: Record<string, number> = {
++  零: 0,
++  〇: 0,
++  一: 1,
++  二: 2,
++  两: 2,
++  三: 3,
++  四: 4,
++  五: 5,
++  六: 6,
++  七: 7,
++  八: 8,
++  九: 9,
++}
++
++function parse_chinese_number(raw: string): number | null {
++  if (!CHINESE_NUMBER_RE.test(raw)) return null
++  let total = 0
++  let current = 0
++  for (const ch of raw) {
++    if (ch in CHINESE_DIGITS) {
++      current = CHINESE_DIGITS[ch]
++    } else if (ch === '十') {
++      total += (current || 1) * 10
++      current = 0
++    } else if (ch === '百') {
++      total += (current || 1) * 100
++      current = 0
++    } else if (ch === '千') {
++      total += (current || 1) * 1000
++      current = 0
++    } else {
++      return null
++    }
++  }
++  return total + current
++}
++
++function pad_number_part(raw: string, width: number) {
++  const safeWidth = Number.isInteger(width) && width > 0 ? width : 3
++  return raw.replace(/^(\d+)/, (digits) => digits.padStart(safeWidth, '0'))
++}
++
++export function extract_manga_number(
++  value: string | null | undefined,
++  width: number = 3
++): string | null {
++  const name = String(value ?? '').normalize('NFKC').trim()
++  if (!name) return null
++
++  const cleaned = name.replace(ISO_DATE_RE, ' ')
++
++  for (const pattern of ARABIC_PATTERNS) {
++    const match = cleaned.match(pattern)
++    if (match?.[1]) return pad_number_part(match[1], width)
++  }
++
++  for (const pattern of CHINESE_PATTERNS) {
++    const match = cleaned.match(pattern)
++    if (!match?.[1]) continue
++    const parsed = parse_chinese_number(match[1])
++    if (parsed !== null && parsed > 0) return pad_number_part(String(parsed), width)
++  }
++
++  return null
++}
+diff --git a/tests/unit/manga_number.spec.ts b/tests/unit/manga_number.spec.ts
+new file mode 100644
+index 0000000..5ac0842
+--- /dev/null
++++ b/tests/unit/manga_number.spec.ts
+@@ -0,0 +1,39 @@
++import { test } from '@japa/runner'
++import { extract_manga_number } from '#utils/manga_number'
++
++test.group('manga volume number extraction', () => {
++  test('recognizes Vol / Volume notation', ({ assert }) => {
++    assert.equal(extract_manga_number('海贼王 Vol.12'), '012')
++    assert.equal(extract_manga_number('海贼王 vol 3 特别版'), '003')
++    assert.equal(extract_manga_number('BLEACH Volume.01'), '001')
++    assert.equal(extract_manga_number('進撃の巨人 VOL.34'), '034')
++    assert.equal(extract_manga_number('标题Vol.2.5'), '002.5')
++  })
++
++  test('recognizes Chinese and Arabic 卷 markers', ({ assert }) => {
++    assert.equal(extract_manga_number('火影忍者 第12卷'), '012')
++    assert.equal(extract_manga_number('火影忍者 第 7 巻'), '007')
++    assert.equal(extract_manga_number('【01卷】 鬼灭之刃'), '001')
++    assert.equal(extract_manga_number('钢之炼金术师 03卷'), '003')
++    assert.equal(extract_manga_number('卷04 某漫画'), '004')
++    assert.equal(extract_manga_number('第一巻 测试'), '001')
++    assert.equal(extract_manga_number('第十二卷 测试'), '012')
++    assert.equal(extract_manga_number('第二十卷 测试'), '020')
++  })
++
++  test('handles fullwidth digits and ignores non-volume numbers', ({ assert }) => {
++    assert.equal(extract_manga_number('测试 Vol．１２'), '012')
++    assert.equal(extract_manga_number('名侦探柯南 2021'), null)
++    assert.equal(extract_manga_number('第69话'), null)
++    assert.equal(extract_manga_number('2022-01-28 连载版 12 话'), null)
++    assert.equal(extract_manga_number('Re:Zero 2'), null)
++    assert.equal(extract_manga_number(''), null)
++    assert.equal(extract_manga_number(null), null)
++    assert.equal(extract_manga_number(undefined), null)
++  })
++
++  test('supports configurable width', ({ assert }) => {
++    assert.equal(extract_manga_number('Vol.3', 2), '03')
++    assert.equal(extract_manga_number('第3卷', 4), '0003')
++  })
++})

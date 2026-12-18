@@ -1,0 +1,128 @@
+From b9b180a7a853c52b4ee3a20b632b6cb8a45a0770 Mon Sep 17 00:00:00 2001
+From: wsdbb72 <17094958+wsdbb72@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 02:17:17 +0800
+Subject: [PATCH] fix(P0-3): restrict image endpoint to authorized media files
+
+---
+ app/controllers/images_controller.ts | 85 ++++++++++++++++++++++++----
+ app/validators/image.ts              |  6 +-
+ 2 files changed, 80 insertions(+), 11 deletions(-)
+
+diff --git a/app/controllers/images_controller.ts b/app/controllers/images_controller.ts
+index 566d884..67e4219 100644
+--- a/app/controllers/images_controller.ts
++++ b/app/controllers/images_controller.ts
+@@ -4,21 +4,86 @@ import fs from 'fs'
+ import path from 'path'
+ import { imageFileBodyValidator, uploadImageBodyValidator } from '#validators/image'
+ import { compressReaderImage, readerImageContentType } from '#services/reader_image_service'
++import {
++  authorizeImageFile,
++  resolveChapterImagePage,
++  resolveRealFile,
++  type ResolvedRealFile,
++} from '#services/media_file_access_service'
+ 
+ export default class ImagesController {
+   public async index({ request, response }: HttpContext) {
+-    const { file, profile = 'original', width, quality } = await imageFileBodyValidator.validate(request.all())
+-
+-    // 由于书签等图片可能为不规则路径,因此不进行路径权限校验
+-    // 检查文件是否存在
+-    const stat = await fs.promises.stat(file).catch(() => null)
+-    if (!stat?.isFile()) {
+-      return response.status(400).json({
+-        message: '图片路径错误',
+-        error: 'image error.',
+-      })
++    const payload = await imageFileBodyValidator.validate(request.all())
++    const { file: requestedFile, chapterId, page, profile = 'original', width, quality } = payload
++    const user = (request as any).user
++
++    let target: ResolvedRealFile | null = null
++
++    if (chapterId != null || page != null) {
++      // 阅读器传 chapterId + page 时，完全忽略客户端 file，由服务端查库/磁盘定位。
++      if (
++        chapterId == null ||
++        page == null ||
++        !Number.isSafeInteger(chapterId) ||
++        !Number.isSafeInteger(page) ||
++        chapterId <= 0 ||
++        page <= 0
++      ) {
++        return response.status(400).json({
++          code: 400,
++          message: '章节图片参数无效',
++          error: 'invalid chapter image reference.',
++        })
++      }
++
++      const located = await resolveChapterImagePage(user, chapterId, page)
++      if (!located.ok) {
++        return response.status(located.status).json({
++          code: located.status,
++          message: located.message,
++          error: 'image access denied.',
++        })
++      }
++
++      target = await resolveRealFile(located.file)
++      if (!target || !(await authorizeImageFile(user, located.file, target.realPath))) {
++        return response.status(403).json({
++          code: 403,
++          message: '没有权限访问该图片',
++          error: 'image access denied.',
++        })
++      }
++    } else {
++      if (!requestedFile) {
++        return response.status(400).json({
++          code: 400,
++          message: '图片路径错误',
++          error: 'image error.',
++        })
++      }
++
++      target = await resolveRealFile(requestedFile)
++      if (!target) {
++        return response.status(400).json({
++          code: 400,
++          message: '图片路径错误',
++          error: 'image error.',
++        })
++      }
++
++      if (!(await authorizeImageFile(user, requestedFile, target.realPath))) {
++        return response.status(403).json({
++          code: 403,
++          message: '没有权限访问该图片',
++          error: 'image access denied.',
++        })
++      }
+     }
+ 
++    // 后续只使用已通过 realpath 边界校验的真实路径。
++    const file = target.realPath
++    const stat = target.stat
++
+     response.header('Cache-Control', 'private, no-cache')
+     if (profile !== 'original') {
+       const config = normalizeImageCompressionConfig(get_config().imageCompress)
+diff --git a/app/validators/image.ts b/app/validators/image.ts
+index 23760ed..9b60b5e 100644
+--- a/app/validators/image.ts
++++ b/app/validators/image.ts
+@@ -3,7 +3,11 @@ import { coverProfiles, imageProfiles } from '#utils/index'
+ 
+ export const imageFileBodyValidator = vine.compile(
+   vine.object({
+-    file: vine.string().trim().minLength(1),
++    // 新版阅读器优先传 chapterId + page，由服务端查库定位图片；
++    // file 保留给封面、头像、书签等受管图片路径（服务端再做 realpath + 权限校验）。
++    file: vine.string().trim().minLength(1).optional(),
++    chapterId: vine.number().withoutDecimals().min(1).nullable().optional(),
++    page: vine.number().withoutDecimals().min(1).nullable().optional(),
+     profile: vine.enum(imageProfiles).optional(),
+     width: vine.number().withoutDecimals().min(400).max(3200).optional(),
+     quality: vine.number().withoutDecimals().min(40).max(95).optional(),
