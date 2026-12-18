@@ -1,0 +1,330 @@
+diff --git a/app/services/scan/scan_chapter_plan.ts b/app/services/scan/scan_chapter_plan.ts
+index bfa8152..c41d42b 100644
+--- a/app/services/scan/scan_chapter_plan.ts
++++ b/app/services/scan/scan_chapter_plan.ts
+@@ -1,6 +1,11 @@
+ import path from 'node:path'
+ import { normalizeChapterPathKey } from '#utils/chapter_path'
+-import { normalize_chapter_name_key, truncate_varchar } from '#utils/varchar'
++import {
++  assert_varchar_within,
++  normalize_chapter_name_key,
++  truncate_varchar,
++  VARCHAR_PATH_MAX,
++} from '#utils/varchar'
+ 
+ export type ScannedChapterLike = {
+   chapterName: string
+@@ -143,7 +148,8 @@ export function buildChapterSyncPlan<T extends ScannedChapterLike, E extends Exi
+   const duplicateScannedKeys: string[] = []
+ 
+   for (const item of scannedChapters) {
+-    const storedPath = truncate_varchar(toStoredPath(item))
++    // Issue #31: chapterPath 完整保存，不再按 191 字符静默截断（超过路径列上限时明确报错）。
++    const storedPath = assert_varchar_within(toStoredPath(item), VARCHAR_PATH_MAX, 'chapterPath')
+     const key = normalizeChapterPathKey(storedPath)
+     if (seenScannedKeys.has(key)) {
+       duplicateScannedKeys.push(key)
+diff --git a/app/services/scan_manga_job.ts b/app/services/scan_manga_job.ts
+index 3fb77bf..c603bb1 100644
+--- a/app/services/scan_manga_job.ts
++++ b/app/services/scan_manga_job.ts
+@@ -20,7 +20,12 @@ import { countPdfPages } from '#utils/pdf_pages'
+ import { extract_chapter_number } from '#utils/chapter_number'
+ import { findMetaChapterIndex, getMetaChapterEntries } from '#utils/chapter_meta'
+ import { extract_manga_number } from '#utils/manga_number'
+-import { truncate_varchar } from '#utils/varchar'
++import {
++  assert_varchar_within,
++  truncate_varchar,
++  VARCHAR_MANGA_PATH_MAX,
++  VARCHAR_PATH_MAX,
++} from '#utils/varchar'
+ import {
+   format_chapter_insert_error,
+   insert_chapter_rows_with_name_recovery,
+@@ -313,7 +318,7 @@ export default class ScanMangaJob {
+             mediaId: this.mediaRecord!.mediaId,
+             pathId: this.pathId,
+             chapterName: entry.storedName,
+-            chapterPath: truncate_varchar(entry.storedPath),
++            chapterPath: entry.storedPath,
+             browseType: this.mediaRecord!.browseType,
+             subTitle: this.chapter_subtitle(item.chapterName, options.fallbackSubTitle),
+             chapterType: truncate_varchar(chapterType),
+@@ -620,8 +625,9 @@ export default class ScanMangaJob {
+     }
+ 
+     this.libraryPath = new LibraryPathContext(this.pathInfo)
+-    const storedMangaPath = this.storedMangaPath
+-    const parentPath = this.parentPath
++    // Issue #31: 漫画路径/父路径按扩容后的列宽校验，不再静默截断。
++    const storedMangaPath = assert_varchar_within(this.storedMangaPath, VARCHAR_MANGA_PATH_MAX, 'mangaPath')
++    const parentPath = assert_varchar_within(this.parentPath, VARCHAR_PATH_MAX, 'parentPath')
+     const mangaPath = this.libraryPath.resolve(storedMangaPath)
+     this.mangaPath = mangaPath
+     this.parentPath = this.libraryPath.resolve(parentPath)
+@@ -807,7 +813,7 @@ export default class ScanMangaJob {
+         },
+         pathId,
+         chapterName: truncate_varchar(mangaName),
+-        chapterPath: truncate_varchar(storedMangaPath),
++        chapterPath: assert_varchar_within(storedMangaPath, VARCHAR_PATH_MAX, 'chapterPath'),
+         browseType: this.mediaRecord.browseType,
+         subTitle: truncate_varchar(subTitle),
+         chapterType: truncate_varchar(singleChapterType),
+@@ -1352,7 +1358,7 @@ export default class ScanMangaJob {
+     }
+     if (!cover) return ''
+ 
+-    const coverStored = truncate_varchar(cover.stored)
++    const coverStored = assert_varchar_within(cover.stored, VARCHAR_PATH_MAX, 'chapterCover')
+     await prisma.chapter.update({
+       where: { chapterId: this.chapterRecord.chapterId },
+       data: { chapterCover: coverStored },
+@@ -1362,9 +1368,9 @@ export default class ScanMangaJob {
+     if (!this.mangaRecord.mangaCover) {
+       await prisma.manga.update({
+         where: { mangaId: this.mangaRecord.mangaId },
+-        data: { mangaCover: cover.stored },
++        data: { mangaCover: coverStored },
+       })
+-      this.mangaRecord.mangaCover = cover.stored
++      this.mangaRecord.mangaCover = coverStored
+     }
+     return cover.file
+   }
+@@ -1378,7 +1384,7 @@ export default class ScanMangaJob {
+     const source = findScannedMangaCover(dir, this.smangaMetaFolder, this.isCloudMedia)
+     if (!source) return ''
+ 
+-    const stored = this.libraryPath.toStoredDataPath(source)
++    const stored = assert_varchar_within(this.libraryPath.toStoredDataPath(source), VARCHAR_PATH_MAX, 'mangaCover')
+     await prisma.manga.update({
+       where: { mangaId: this.mangaRecord.mangaId },
+       data: { mangaCover: stored },
+diff --git a/app/utils/varchar.ts b/app/utils/varchar.ts
+index 3527b8c..8534c8f 100644
+--- a/app/utils/varchar.ts
++++ b/app/utils/varchar.ts
+@@ -1,4 +1,27 @@
+ export const VARCHAR_191_MAX = 191
++/** Issue #31：路径列扩容后的上限（MySQL utf8mb4 VARCHAR(768)），不再静默截断路径。 */
++export const VARCHAR_PATH_MAX = 768
++/** manga.mangaPath 受 uniqueMangaPath(pathId, mangaPath) 索引长度限制，上限 512。 */
++export const VARCHAR_MANGA_PATH_MAX = 512
++
++/**
++ * 校验字符串是否超过指定字符上限；超长时抛出明确错误，避免静默截断成指向不存在文件的路径。
++ * 按 Unicode 码点计数，与 MySQL VARCHAR(n) 的字符口径一致。
++ */
++export function assert_varchar_within(
++  value: string | null | undefined,
++  max: number,
++  label = 'value'
++): string {
++  const text = String(value ?? '')
++  if (!text) return ''
++  const characters = Array.from(text)
++  if (characters.length > max) {
++    const preview = characters.slice(0, 120).join('')
++    throw new Error(`${label} 长度 ${characters.length} 超过数据库上限 ${max} 字符，拒绝静默截断: ${preview}…`)
++  }
++  return text
++}
+ 
+ /**
+  * 截断到 MySQL VARCHAR(191) 的字符上限。
+diff --git a/prisma/mysql/migrations/20261218160000_long_path_columns/migration.sql b/prisma/mysql/migrations/20261218160000_long_path_columns/migration.sql
+new file mode 100644
+index 0000000..cb0e80f
+--- /dev/null
++++ b/prisma/mysql/migrations/20261218160000_long_path_columns/migration.sql
+@@ -0,0 +1,16 @@
++-- Issue #31: chapterPath/mangaPath 原为 VARCHAR(191)，长目录/长文件名会被静默截断。
++-- 路径列按用途扩容（MySQL utf8mb4）：chapterPath/cover 768 字符；mangaPath 512 字符
++-- （uniqueMangaPath(pathId, mangaPath) 索引 4 + 512*4 = 2052 bytes <= 3072 上限）。
++-- MODIFY 幂等，可重复执行。
++ALTER TABLE `chapter`
++  MODIFY COLUMN `chapterPath` VARCHAR(768) NOT NULL,
++  MODIFY COLUMN `chapterCover` VARCHAR(768) NULL;
++ALTER TABLE `manga`
++  MODIFY COLUMN `mangaPath` VARCHAR(512) NOT NULL,
++  MODIFY COLUMN `parentPath` VARCHAR(768) NULL,
++  MODIFY COLUMN `mangaCover` VARCHAR(768) NULL;
++ALTER TABLE `compress`
++  MODIFY COLUMN `compressPath` VARCHAR(768) NOT NULL,
++  MODIFY COLUMN `chapterPath` VARCHAR(768) NOT NULL;
++ALTER TABLE `history`
++  MODIFY COLUMN `chapterPath` VARCHAR(768) NULL;
+diff --git a/prisma/mysql/schema.prisma b/prisma/mysql/schema.prisma
+index 4740956..604fe5f 100644
+--- a/prisma/mysql/schema.prisma
++++ b/prisma/mysql/schema.prisma
+@@ -39,9 +39,9 @@ model chapter {
+   createTime    DateTime   @default(now()) @db.DateTime(6)
+   updateTime    DateTime   @default(now()) @updatedAt @db.DateTime(6)
+   chapterName   String     @db.VarChar(191)
+-  chapterPath   String     @db.VarChar(191)
++  chapterPath   String     @db.VarChar(768)
+   chapterType   String     @default("image") @db.VarChar(191)
+-  chapterCover  String?    @db.VarChar(191)
++  chapterCover  String?    @db.VarChar(768)
+   chapterNumber String?    @db.VarChar(191)
+   deleteFlag    Int        @default(0)
+   bookmarks     bookmark[]
+@@ -81,7 +81,7 @@ model collect {
+ model compress {
+   compressId     Int      @id @unique(map: "id") @default(autoincrement()) @db.UnsignedInt
+   compressType   String   @db.VarChar(191)
+-  compressPath   String   @db.VarChar(191)
++  compressPath   String   @db.VarChar(768)
+   compressStatus String?  @db.VarChar(191)
+   imageCount     Int?     @db.UnsignedInt
+   mediaId        Int      @db.UnsignedInt
+@@ -89,7 +89,7 @@ model compress {
+   mangaId        Int      @db.UnsignedInt
+   chapter        chapter  @relation(fields: [chapterId], references: [chapterId])
+   chapterId      Int      @unique(map: "uniqueChapter") @db.UnsignedInt
+-  chapterPath    String   @db.VarChar(191)
++  chapterPath    String   @db.VarChar(768)
+   userId         Int?     @db.UnsignedInt
+   createTime     DateTime @default(now()) @db.DateTime(6)
+   updateTime     DateTime @default(now()) @updatedAt @db.DateTime(6)
+@@ -107,7 +107,7 @@ model history {
+   chapter     chapter  @relation(fields: [chapterId], references: [chapterId])
+   chapterId   Int      @db.UnsignedInt
+   chapterName String?  @db.VarChar(191)
+-  chapterPath String?  @db.VarChar(191)
++  chapterPath String?  @db.VarChar(768)
+   browseType  String   @default("flow") @db.VarChar(191)
+   createTime  DateTime @default(now()) @db.DateTime(6)
+   updateTime  DateTime @default(now()) @updatedAt @db.DateTime(6)
+@@ -173,9 +173,9 @@ model manga {
+   path          path       @relation(fields: [pathId], references: [pathId])
+   pathId        Int        @db.UnsignedInt
+   mangaName     String     @db.VarChar(191)
+-  mangaPath     String     @db.VarChar(191)
+-  parentPath    String?    @db.VarChar(191)
+-  mangaCover    String?    @db.VarChar(191)
++  mangaPath     String     @db.VarChar(512)
++  parentPath    String?    @db.VarChar(768)
++  mangaCover    String?    @db.VarChar(768)
+   mangaNumber   String?    @db.VarChar(191)
+   chapterCount  Int        @default(0) @db.UnsignedInt
+   browseType    String     @default("flow") @db.VarChar(191)
+diff --git a/prisma/pgsql/migrations/20261218160000_long_path_columns/migration.sql b/prisma/pgsql/migrations/20261218160000_long_path_columns/migration.sql
+new file mode 100644
+index 0000000..30860ef
+--- /dev/null
++++ b/prisma/pgsql/migrations/20261218160000_long_path_columns/migration.sql
+@@ -0,0 +1 @@
++-- Issue #31: PostgreSQL 的 chapterPath/mangaPath 等路径列已是 TEXT，无需变更。
+diff --git a/prisma/sqlite/migrations/20261218160000_long_path_columns/migration.sql b/prisma/sqlite/migrations/20261218160000_long_path_columns/migration.sql
+new file mode 100644
+index 0000000..9561a5e
+--- /dev/null
++++ b/prisma/sqlite/migrations/20261218160000_long_path_columns/migration.sql
+@@ -0,0 +1 @@
++-- Issue #31: SQLite 的 chapterPath/mangaPath 等路径列已是 TEXT，无需变更。
+diff --git a/tests/unit/chapter_limits.spec.ts b/tests/unit/chapter_limits.spec.ts
+index 4b972f1..a9cbed7 100644
+--- a/tests/unit/chapter_limits.spec.ts
++++ b/tests/unit/chapter_limits.spec.ts
+@@ -156,7 +156,7 @@ test.group('chapter name sync dedup (Issue #26)', () => {
+     assert.lengthOf(plan.scanned, 2)
+   })
+ 
+-  test('deduplicates after varchar(191) truncation and truncates stored paths', ({ assert }) => {
++  test('deduplicates after varchar(191) truncation and preserves long stored paths (Issue #31)', ({ assert }) => {
+     const base = '长'.repeat(191)
+     const scanned = [
+       { chapterName: `${base}甲`, chapterPath: '/m/a.cbz', chapterType: 'zip' },
+@@ -176,7 +176,8 @@ test.group('chapter name sync dedup (Issue #26)', () => {
+       [],
+       toStored
+     )
+-    assert.equal(longPathPlan.newChapters[0].storedPath.length, 191)
++    // Issue #31: chapterPath 列扩容为 VARCHAR(768)，长路径完整保留不再截断。
++    assert.equal(longPathPlan.newChapters[0].storedPath, longPath)
+ 
+     const existing = [
+       { chapterId: 1, chapterName: `${base}旧`, chapterPath: '/m/old.cbz', chapterType: 'zip' },
+diff --git a/tests/unit/long_path_columns.spec.ts b/tests/unit/long_path_columns.spec.ts
+new file mode 100644
+index 0000000..92e26c9
+--- /dev/null
++++ b/tests/unit/long_path_columns.spec.ts
+@@ -0,0 +1,72 @@
++import { test } from '@japa/runner'
++import { buildChapterSyncPlan } from '#services/scan/scan_chapter_plan'
++import {
++  assert_varchar_within,
++  truncate_varchar,
++  VARCHAR_191_MAX,
++  VARCHAR_MANGA_PATH_MAX,
++  VARCHAR_PATH_MAX,
++} from '#utils/varchar'
++
++const stored = (item: { chapterPath: string }) => item.chapterPath
++
++test.group('long path columns (Issue #31)', () => {
++  test('path limits follow the widened schema columns', ({ assert }) => {
++    assert.equal(VARCHAR_PATH_MAX, 768)
++    assert.equal(VARCHAR_MANGA_PATH_MAX, 512)
++    assert.equal(VARCHAR_191_MAX, 191)
++  })
++
++  test('assert_varchar_within accepts boundary values and rejects overflow with a clear error', ({ assert }) => {
++    const ok = 'a'.repeat(VARCHAR_PATH_MAX)
++    assert.equal(assert_varchar_within(ok, VARCHAR_PATH_MAX, 'chapterPath'), ok)
++    assert.equal(assert_varchar_within('', VARCHAR_PATH_MAX), '')
++    assert.equal(assert_varchar_within(null, VARCHAR_PATH_MAX), '')
++
++    // 按 Unicode 码点计数：emoji 只算 1 个字符，不会误判超长。
++    const emoji = '🎀'.repeat(VARCHAR_PATH_MAX)
++    assert.equal(Array.from(assert_varchar_within(emoji, VARCHAR_PATH_MAX)).length, VARCHAR_PATH_MAX)
++
++    assert.throws(
++      () => assert_varchar_within('a'.repeat(VARCHAR_PATH_MAX + 1), VARCHAR_PATH_MAX, 'chapterPath'),
++      /chapterPath 长度 769 超过数据库上限 768 字符，拒绝静默截断/
++    )
++  })
++
++  test('chapter sync plan keeps >191-char chapterPath intact while still truncating chapterName', ({ assert }) => {
++    const longPath =
++      '/mnt/manga/本子（长篇）/ERECT TOUCH (エレクトさわる)/' +
++      '[ERECT TOUCH (エレクトさわる)]PANDRA saga 3rd ignition -雷光神姫アイギスマギア- III 電子書籍限定版 (62611)/' +
++      '[ERECT TOUCH (エレクトさわる)]PANDRA saga 3rd ignition -雷光神姫アイギスマギア- III 電子書籍限定版.cbz'
++    assert.isAbove(longPath.length, 191)
++    assert.isAtMost(Array.from(longPath).length, VARCHAR_PATH_MAX)
++
++    const longName = `${'章节名'.repeat(80)}.cbz`
++    const scanned = [{ chapterName: longName, chapterPath: longPath, chapterType: 'zip' }]
++
++    // 既有 DB 行保存完整长路径时，重扫必须命中同一章节而不是新建重复行。
++    const existing = [
++      { chapterId: 421620, chapterPath: longPath, chapterName: 'old name', chapterType: 'zip', picNum: 10 },
++    ]
++    const plan = buildChapterSyncPlan(scanned, existing, stored)
++
++    assert.lengthOf(plan.newChapters, 0)
++    assert.lengthOf(plan.deletedChapters, 0)
++    assert.lengthOf(plan.existingMatches, 1)
++    assert.equal(plan.existingMatches[0].storedPath, longPath)
++    assert.equal(plan.existingMatches[0].existing.chapterId, 421620)
++
++    // chapterName 仍是 VARCHAR(191)（受 oname 唯一索引长度限制），保持截断行为。
++    assert.lengthOf(Array.from(plan.existingMatches[0].storedName), VARCHAR_191_MAX)
++    assert.equal(plan.existingMatches[0].storedName, truncate_varchar(longName))
++  })
++
++  test('chapter sync plan rejects chapterPath over the widened path limit instead of truncating', ({ assert }) => {
++    const tooLong = `/mnt/manga/${'x'.repeat(VARCHAR_PATH_MAX)}.cbz`
++    const scanned = [{ chapterName: '01', chapterPath: tooLong, chapterType: 'zip' }]
++    assert.throws(
++      () => buildChapterSyncPlan(scanned, [], stored),
++      /chapterPath 长度 \d+ 超过数据库上限 768 字符/
++    )
++  })
++})
